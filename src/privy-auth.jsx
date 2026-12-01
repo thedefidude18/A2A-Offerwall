@@ -55,7 +55,11 @@ function PrivyBridge() {
             const response = await fetch('/api/auth/privy', {
               method: 'POST',
               credentials: 'same-origin',
-              headers: {Authorization: `Bearer ${accessToken}`}
+              headers: {Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                email: user?.email?.address || user?.google?.email || '',
+                wallet_address: user?.wallet?.address || ''
+              })
             });
             const data = await response.json().catch(() => ({}));
             if (response.ok) {

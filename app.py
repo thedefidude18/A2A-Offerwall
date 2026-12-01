@@ -105,6 +105,8 @@ def init_db():
     opportunity_columns = table_columns(db, "opportunities")
     if "reward_atomic" not in opportunity_columns:
         db.execute("ALTER TABLE opportunities ADD COLUMN reward_atomic TEXT NOT NULL DEFAULT '0'")
+    if "banner_url" not in opportunity_columns:
+        db.execute("ALTER TABLE opportunities ADD COLUMN banner_url TEXT NOT NULL DEFAULT ''")
     for row in db.execute("SELECT id,reward_cents FROM opportunities WHERE reward_atomic='0'").fetchall():
         db.execute("UPDATE opportunities SET currency=CASE WHEN currency='NGN' THEN 'cNGN' ELSE currency END,reward_atomic=? WHERE id=?",(str((int(row["reward_cents"])//100)*10**18),row["id"]))
     if "privy_user_id" not in user_columns:
@@ -307,6 +309,17 @@ class Handler(BaseHTTPRequestHandler):
         content_type = "text/html; charset=utf-8" if filename.suffix == ".html" else "text/css; charset=utf-8" if filename.suffix == ".css" else "text/javascript; charset=utf-8"
         data = filename.read_bytes(); self.send_response(200); self.send_header("Content-Type", content_type); self.send_header("Content-Length", str(len(data))); self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("Referrer-Policy", "same-origin"); self.send_header("X-Frame-Options", "DENY"); self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: https:; connect-src 'self' https://*.privy.io; frame-src https://*.privy.io https://accounts.google.com; font-src 'self' data: https:; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(data)
 
+    def _format_privy_display_name(self, email="", wallet_address=""):
+        email = str(email or "").strip()
+        wallet = str(wallet_address or "").strip()
+        if email and "@" in email and not email.endswith("@users.invalid"):
+            local, _, domain = email.partition("@")
+            short_local = local[:8] + "…" if len(local) > 8 else local
+            return f"{short_local}@{domain}"[:36]
+        if re.fullmatch(r"0x[a-fA-F0-9]{40}", wallet):
+            return f"{wallet[:6]}…{wallet[-4:]}"
+        return "New member"
+
     def privy_login(self, db):
         authorization = self.headers.get("Authorization", "")
         scheme, _, token = authorization.partition(" ")
@@ -316,7 +329,22 @@ class Handler(BaseHTTPRequestHandler):
         subject = str(claims.get("sub", ""))
         if not subject or len(subject) > 255:
             raise APIError(401, "Privy token has no valid user identity")
+        body = {}
+        if int(self.headers.get("Content-Length") or "0") > 0:
+            try: body = self.body()
+            except APIError: body = {}
+        display_name = self._format_privy_display_name(
+            body.get("email") or claims.get("email", ""),
+            body.get("wallet_address") or claims.get("wallet_address", ""),
+        )
         row = self.ensure_privy_user(db, subject)
+        if display_name != "New member":
+            db.execute(
+                """INSERT INTO profiles(user_id,display_name,updated_at) VALUES(?,?,?)
+                   ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name, updated_at=excluded.updated_at
+                   WHERE profiles.display_name IN ('', 'New member', 'Privy account')""",
+                (row["id"], display_name, now()),
+            )
         self.new_privy_session(subject)
         self.send_json({"ok": True, "auth_provider": "privy"}, 200, {"Set-Cookie": self.cookie_header(self.session_value)})
 
@@ -964,9 +992,11 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json({"id":service_id,"status":"published","checkout_status":"unavailable"})
 
     def create_opportunity(self,db,user):
-        d=self.body(); title=str(d.get("title","")).strip(); desc=str(d.get("description","")).strip(); cat=str(d.get("category","Research")); currency=str(d.get("currency","cNGN")); slots=d.get("slots",1); caps=d.get("capabilities",[])
-        if user.get("identity_status")!="verified": raise APIError(403,"Verify the account owner with Self ID before publishing an offer")
+        d=self.body(); title=str(d.get("title","")).strip(); desc=str(d.get("description","")).strip(); cat=str(d.get("category","Research")); currency=str(d.get("currency","cNGN")); slots=d.get("slots",1); caps=d.get("capabilities",[]); save_draft=bool(d.get("save_as_draft",False)); banner_url=str(d.get("banner_url","")).strip()
+        if not save_draft and user.get("identity_status")!="verified": raise APIError(403,"Verify the account owner with Self ID before publishing an offer")
         if not title or not desc or len(title)>120: raise APIError(400,"Title and description are required")
+        if banner_url and not (banner_url.startswith("https://") or re.match(r"^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$",banner_url)) or len(banner_url)>450000:
+            raise APIError(400,"Banner must be an HTTPS image URL or image upload under 350 KB")
         if currency not in ("cNGN","USDT","CELO"): raise APIError(400,"Choose cNGN, USDT, or CELO")
         decimals=6 if currency=="USDT" else 18
         try:
@@ -977,7 +1007,8 @@ class Handler(BaseHTTPRequestHandler):
         if int(reward_atomic)>10**36 or not isinstance(slots,int) or not 1<=slots<=10000: raise APIError(400,"Reward or slots are invalid")
         if cat not in ("Research","Testing","Data","Content","Agent services","Human-assisted"): raise APIError(400,"Choose a supported category")
         if d.get("ai_policy","allowed") not in ("allowed","prohibited"): raise APIError(400,"AI policy must be allowed or prohibited")
-        oid=uid(); stamp=now(); db.execute("INSERT INTO opportunities(id,publisher_id,publisher_name,publisher_type,title,description,category,capabilities,reward_cents,currency,reward_atomic,slots,ai_policy,human_required,verification_required,evidence_hint,created_at) VALUES(?,?,?,?,?,?,?, ?,0,?,?,?,?,?,?,?,?)",(oid,user["id"],"Your studio","Business",title,desc,cat,json.dumps(caps[:20]),currency,reward_atomic,slots,d.get("ai_policy","allowed"),int(bool(d.get("human_required"))),int(bool(d.get("verification_required"))),str(d.get("evidence_hint","Written summary"))[:160],stamp)); self.audit(db,user,"opportunity.published",oid); self.send_json({"id":oid,"status":"published"},201)
+        status="draft" if save_draft else "published"
+        oid=uid(); stamp=now(); db.execute("INSERT INTO opportunities(id,publisher_id,publisher_name,publisher_type,title,description,category,capabilities,reward_cents,currency,reward_atomic,slots,ai_policy,human_required,verification_required,status,evidence_hint,banner_url,created_at) VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?)",(oid,user["id"],"Your studio","Business",title,desc,cat,json.dumps(caps[:20]),currency,reward_atomic,slots,d.get("ai_policy","allowed"),int(bool(d.get("human_required"))),int(bool(d.get("verification_required"))),status,str(d.get("evidence_hint","Written summary"))[:160],banner_url,stamp)); self.audit(db,user,f"opportunity.{status}",oid); self.send_json({"id":oid,"status":status},201)
 
     def opportunity_action(self,db,user,parts):
         oid=parts[3]
