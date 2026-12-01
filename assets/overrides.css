@@ -35,3 +35,9 @@
 .ticker-controls button{display:grid;place-items:center;width:30px;height:30px;border:1px solid #e5e2f2;border-radius:8px;background:#fff;color:#6451bd;font-size:18px;line-height:1}
 .ticker-controls button:hover{background:#f5f2ff;border-color:#cfc5fa}
 @media(max-width:640px){.ticker-controls button{width:27px;height:27px}.opportunity-ticker{scrollbar-width:none}}
+
+
+.header-wallet-badge{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;padding:0 11px;border:1px solid #d8f2e4;border-radius:10px;background:#f1fcf6;color:#11824c;font:700 13px var(--sans);white-space:nowrap}
+.header-wallet-badge span{display:grid;place-items:center;width:21px;height:21px;border-radius:6px;background:#dcf8e9;color:#138d50;font-size:14px}
+.header-wallet-badge:hover{background:#e6f9ee;border-color:#bce8ce}
+@media(max-width:650px){.header-wallet-badge{min-height:32px;padding:0 7px;gap:4px;font-size:12px}.header-wallet-badge span{width:18px;height:18px;font-size:12px}.header-dashboard-link b{display:none}}
