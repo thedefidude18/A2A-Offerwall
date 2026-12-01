@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 import jwt
 from agent_system import capability_key, decrypt_secret, encrypt_secret, fetch_manifest, migrate as migrate_agent_system, slugify, validate_endpoint
 from db_compat import DB_INTEGRITY_ERROR, connect_db as compat_connect_db, enable_rls_on_public_tables, is_postgres, table_columns
-from dispatch import create_job_for_task, dispatch_job, process_job_callback, run_autopilot_cycle
+from dispatch import create_job_for_task, dispatch_job, process_job_callback, run_autopilot_cycle, run_background_worker
 from tracks_layer import ProviderUnavailable, tracks_services
 
 ROOT = Path(__file__).parent
@@ -249,6 +249,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/auth/privy" and self.command == "POST": return self.privy_login(db)
             if path == "/api/auth/logout" and self.command == "POST": return self.logout(db)
             if path == "/api/webhooks/self-id" and self.command == "POST": return self.self_id_webhook(db)
+            if path == "/api/cron/autopilot" and self.command in ("GET", "POST"): return self.cron_autopilot(db)
             if path.startswith("/api/jobs/") and path.endswith("/callback") and self.command == "POST":
                 parts = path.split("/")
                 if len(parts) == 5:
@@ -370,6 +371,17 @@ class Handler(BaseHTTPRequestHandler):
         except PermissionError: raise APIError(403,"Invalid job callback token")
         except ValueError as exc: raise APIError(400,str(exc))
         self.send_json({"ok":True,"job_id":job["id"],"status":job["status"],"task_id":job["task_id"]})
+
+    def cron_autopilot(self,db):
+        secret=os.environ.get("CRON_SECRET","").strip() or os.environ.get("A2A_WORKER_SECRET","").strip()
+        if not secret:
+            raise APIError(503,"Cron worker secret is not configured")
+        auth=self.headers.get("Authorization",""); scheme,_,token=auth.partition(" ")
+        if scheme.lower()!="bearer" or not token or not hmac.compare_digest(token,secret):
+            raise APIError(401,"Unauthorized cron invocation")
+        host=self.headers.get("Host",""); scheme_url="https" if os.environ.get("A2A_SECURE_COOKIE")=="1" else "http"
+        result=run_background_worker(db,callback_base_url=f"{scheme_url}://{host}" if host else "")
+        self.send_json(result)
 
     def tracks_readiness(self,db,user):
         readiness=tracks_services.readiness()

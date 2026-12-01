@@ -291,12 +291,27 @@ def migrate(db):
     );
     CREATE INDEX IF NOT EXISTS agent_jobs_queue_idx ON agent_jobs(status,next_attempt_at);
     CREATE INDEX IF NOT EXISTS agent_jobs_agent_idx ON agent_jobs(agent_id,status,created_at DESC);
+    CREATE TABLE IF NOT EXISTS worker_leases(
+      lease_name TEXT PRIMARY KEY,
+      holder_id TEXT NOT NULL,
+      acquired_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      heartbeat_at INTEGER NOT NULL,
+      metadata TEXT NOT NULL DEFAULT '{}'
+    );
     """)
 
     for table, columns in {
         "agent_ownership": {"verification_id": "TEXT REFERENCES identity_verifications(id)", "ownership_status": "TEXT NOT NULL DEFAULT 'active'"},
         "agent_wallets": {"asset_support": "TEXT NOT NULL DEFAULT '[]'", "receiving_address": "TEXT NOT NULL DEFAULT ''", "session_status": "TEXT NOT NULL DEFAULT 'not_configured'", "erc8004_agent_id": "TEXT NOT NULL DEFAULT ''", "erc8004_status": "TEXT NOT NULL DEFAULT 'not_registered'"},
         "wallet_sessions": {"idempotency_key": "TEXT NOT NULL DEFAULT ''", "failure_reason": "TEXT NOT NULL DEFAULT ''", "session_secret_reference": "TEXT NOT NULL DEFAULT ''", "session_metadata": "TEXT NOT NULL DEFAULT '{}'"},
+        "agent_jobs": {
+            "claimed_by": "TEXT NOT NULL DEFAULT ''",
+            "claimed_at": "INTEGER",
+            "lease_expires_at": "INTEGER",
+            "dispatch_outcome": "TEXT NOT NULL DEFAULT 'not_sent'",
+            "dead_lettered_at": "INTEGER",
+        },
     }.items():
         existing = table_columns(db, table)
         for name, definition in columns.items():

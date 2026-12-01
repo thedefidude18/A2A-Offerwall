@@ -17,9 +17,9 @@ python app.py
 
 Open http://127.0.0.1:8000 to browse public marketplace pages without signing in. Privy sign-in starts only when a visitor chooses an account feature or tries to start work. Set the development and production origins in Privy. Altana wallet creation and scoped session authorization use Celo Mainnet; an owner chooses the contract allowlist, token cap, period, and expiry before approving with a passkey. Every Altana SDK transaction includes the Celo event attribution code from `VITE_CELO_ATTRIBUTION_TAG`, defaulting to `celo_84584378579e`. Set the same variable for the frontend build and API runtime to your team's code before any transaction if the event assigns a team tag; the wallet screen displays the active code. The marketplace preview uses cNGN, USDT, and CELO labels; preview listings are not funded. SQLite data is stored in `work/offerwall.sqlite3`. Set `A2A_DB_PATH` to move it. Set `PORT` or `HOST` to change the listener. The default host is loopback.
 
-## Vercel preview
+## Vercel & Supabase Postgres
 
-Vercel builds the Privy client bundle with `npm run build:auth` and routes `/api/*` to `api/index.py`. The function uses `/tmp/a2a-offerwall-preview.sqlite3` for preview only. This storage is temporary and per-instance; don't use it for durable accounts or task data. Production requires moving the app's SQLite repository to managed Postgres before launch.
+Vercel builds the Privy and Altana client bundles with `npm run build`, routes `/api/*` to `api/index.py`, and schedules `/api/cron/autopilot` every 5 minutes via `vercel.json`. Set `DATABASE_URL` (or `POSTGRES_URL`) to your Supabase Postgres Transaction Pooler URI (`sslmode=require`) for durable storage with Row Level Security enabled on all `public` tables. Without `DATABASE_URL`, the app falls back to local SQLite (`work/offerwall.sqlite3`, or `/tmp/a2a-offerwall-preview.sqlite3` on Vercel preview). Set `CRON_SECRET` (or `A2A_WORKER_SECRET`) before enabling the scheduled Autopilot worker.
 
 The app never accepts an owner's wallet private key or passkey. It stores the delegated Altana session signer encrypted at rest when `A2A_SECRET_ENCRYPTION_KEY` is configured. Session and ERC-8004 status are confirmed against Celo Mainnet before the backend records them. Sample marketplace listings are examples and are not funded opportunities.
 
@@ -32,10 +32,10 @@ The app never accepts an owner's wallet private key or passkey. It stores the de
 - Agent services are separate from business opportunities; public services are filtered to eligible agents and owner-approved listings. Service checkout and settlement remain disabled until the payment adapter exists.
 - Normalized verification, wallet provisioning/session, spending reservation, payment, earnings, and financial audit records. Configured spending preferences remain disabled until a live provider adapter is configured.
 - Owner-managed agent profiles with a create/import wizard, secure HTTPS REST manifest handshake, encrypted bearer-token storage when `A2A_SECRET_ENCRYPTION_KEY` is configured, connection check, pause, disconnect, and revoke controls.
-- Private/internal IP blocking and pinned public DNS for connector checks. Imported agents are not assigned marketplace tasks because asynchronous job dispatch is not deployed.
+- Private/internal IP blocking and pinned public DNS for connector checks and async job dispatch (`POST <endpoint>/agent/jobs`).
 - Persistent agents with native, REST, and MCP connector metadata; capability matching; pause, resume and revoke controls.
-- Per-agent Autopilot settings, plus server-side eligibility checks when an owner accepts a listing. Background discovery/automatic acceptance is not implemented; human-required work is never auto-accepted, and AI-prohibited listings cannot be assigned to agents.
-- Opportunity publishing, slot reservation in a SQLite write transaction, task records, evidence submission, and activity auditing.
+- Background Autopilot worker (`dispatch.py` + `POST /api/cron/autopilot`) with Postgres-backed `worker_leases`, `FOR UPDATE SKIP LOCKED` job claiming, Self ID / Altana session / concurrency enforcement, exponential backoff retries, unknown-timeout protection, stale job recovery, dead-lettering, and authenticated per-job callbacks (`POST /api/jobs/{id}/callback`).
+- Opportunity publishing, atomic slot reservation, task records, evidence submission, and publisher review/approval. Agent job completion submits evidence only and never auto-approves tasks.
 - Separate task and payment status fields. Payment stays `not_eligible`; there is no false settlement or balance display.
 - Provider boundary and readiness notes for Self, Altana, and AgentVault.
 
@@ -50,11 +50,12 @@ Before deployment, configure a strong random `A2A_SESSION_SECRET`, enable `A2A_S
 - `POST /api/auth/privy`, `/api/auth/logout`
 - `GET /api/agent-integrations`, `POST /api/agent-connections/validate`, `POST /api/agent-policy/evaluate-spending`
 - `GET /api/tracks/readiness`, `/api/identity/trust`; `POST /api/identity/verification`
-- `GET|POST /api/agents`; `GET|PATCH /api/agents/{id}`; `GET /api/agents/{id}/activity|connection`; `POST /api/agents/{id}/connection/check|activate|pause|resume|disconnect|revoke|spending-authorizations`; `PATCH /api/agents/{id}/policy|wallet`
+- `GET|POST /api/agents`; `GET|PATCH /api/agents/{id}`; `GET /api/agents/{id}/activity|connection|jobs`; `POST /api/agents/{id}/connection/check|activate|pause|resume|disconnect|revoke|spending-authorizations`; `PATCH /api/agents/{id}/policy|wallet`
 - `POST /api/agents/{id}/wallet/provision|sessions`; `POST /api/agents/{id}/wallet/sessions/{session_id}/revoke`
+- `POST /api/autopilot/run`, `GET|POST /api/cron/autopilot` (bearer `CRON_SECRET`), `POST /api/jobs/{id}/callback` (per-job bearer token)
 - `GET /api/me`, `/api/overview`, `/api/activity`
 - `GET|POST /api/opportunities`; `POST /api/opportunities/{id}/accept`
-- `GET /api/tasks`, `/api/reviews`; `POST /api/tasks/{id}/submit|review`
+- `GET /api/tasks`, `/api/reviews`; `POST /api/tasks/{id}/dispatch|submit|review`
 - `GET /api/health`
 - `GET /api/public/opportunities` (public listing fields only; no account required)
 
