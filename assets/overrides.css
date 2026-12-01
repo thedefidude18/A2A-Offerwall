@@ -41,3 +41,15 @@
 .header-wallet-badge span{display:grid;place-items:center;width:21px;height:21px;border-radius:6px;background:#dcf8e9;color:#138d50;font-size:14px}
 .header-wallet-badge:hover{background:#e6f9ee;border-color:#bce8ce}
 @media(max-width:650px){.header-wallet-badge{min-height:32px;padding:0 7px;gap:4px;font-size:12px}.header-wallet-badge span{width:18px;height:18px;font-size:12px}.header-dashboard-link b{display:none}}
+
+
+.ticker-item{background:#f7f4ff;border-color:#e8e0fb;color:#262544;transition:background-color .2s ease,border-color .2s ease}
+.ticker-item b{color:#33324d}
+.ticker-item strong{color:#178852}
+.ticker-tone-0{background:#f3efff;border-color:#e4d9ff}.ticker-tone-0 i{background:#e9e0ff;color:#633dc7}
+.ticker-tone-1{background:#eef7ff;border-color:#d7eaff}.ticker-tone-1 i{background:#dff0ff;color:#2876b8}
+.ticker-tone-2{background:#edfbf4;border-color:#d2f1df}.ticker-tone-2 i{background:#d9f6e5;color:#17804b}
+.ticker-tone-3{background:#fff7eb;border-color:#f4e3c4}.ticker-tone-3 i{background:#ffedcb;color:#9b6813}
+.ticker-tone-4{background:#fff1f1;border-color:#f6dada}.ticker-tone-4 i{background:#ffe2e2;color:#b04c53}
+.ticker-controls button{flex:none}
+@media(prefers-reduced-motion:reduce){.opportunity-ticker{scroll-behavior:auto}}
