@@ -11,3 +11,18 @@
 @media(max-width:650px){.trust-strip .trust-item{border-left:0}.market-right{align-items:stretch}.market-right .side-panel{min-height:110px}.home-grid .offer-card{min-height:178px}.global-search{min-width:72px}}
 .market-top-right{align-items:center}.auth-status{max-width:min(420px,48vw);margin:0;padding:9px 12px;border:1px solid #f0c8c4;border-radius:10px;background:#fff6f5;color:#9b2c23;font-size:15px;line-height:1.4}.auth-status[hidden]{display:none!important}.auth-status[data-state="loading"]{border-color:#e6e1fb;background:#faf9ff;color:#625587}@media(max-width:650px){.auth-status{position:fixed;top:70px;right:12px;z-index:20;width:min(360px,calc(100vw - 24px));max-width:none;font-size:14px}}
 
+
+.header-dashboard-link,.header-profile-link{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:36px;padding:0 10px;border:1px solid #e7e8f3;border-radius:9px;background:#fff;color:#303653;font:600 13px var(--sans);white-space:nowrap}
+.header-dashboard-link span{font-size:18px;color:#5d41d6}
+.header-dashboard-link:hover,.header-profile-link:hover{background:#f7f5ff;border-color:#dcd6fb}
+.header-profile-link{border-color:transparent;background:transparent}
+.header-profile-link #profile-email{display:block;max-width:130px;overflow:hidden;text-overflow:ellipsis}
+.leaderboard-summary{display:flex;justify-content:space-between;align-items:center;gap:14px;margin:0 0 12px;color:#757d96;font:600 14px var(--mono);letter-spacing:.08em}
+.leaderboard-table-wrap{overflow:auto}
+.leaderboard-table{width:100%;border-collapse:collapse;min-width:520px}
+.leaderboard-table th{padding:14px 16px;text-align:left;color:#858ca2;background:#fafaff;border-bottom:1px solid #eceefa;font:600 14px var(--sans)}
+.leaderboard-table td{padding:0;border:0}
+.leaderboard-table-empty{display:grid;gap:7px;justify-items:center;padding:30px 18px;color:#858ca2;text-align:center}
+.leaderboard-table-empty strong{color:#303653;font-size:15px}
+.leaderboard-table-empty span{font-size:14px;line-height:1.5}
+@media(max-width:650px){.header-dashboard-link{padding:0 7px}.header-profile-link{width:34px;padding:0}.header-profile-link #profile-email{display:none}.top-actions .notif{display:none}#header-signout{display:none}.leaderboard-summary{align-items:flex-start;flex-direction:column}}
