@@ -33,9 +33,19 @@ COOKIE = "a2a_session"
 PRIVY_APP_ID = os.environ.get("PRIVY_APP_ID", "cm8s0beg200jbava4d5szjlyc")
 PRIVY_JWKS_URL = f"https://auth.privy.io/api/v1/apps/{PRIVY_APP_ID}/jwks.json"
 PRIVY_JWKS_CLIENT = jwt.PyJWKClient(PRIVY_JWKS_URL, cache_jwk_set=True, lifespan=3600, timeout=5)
-CELO_RPC_URL = os.environ.get("CELO_RPC_URL", "https://celo-rpc.publicnode.com")
-CELO_KEYSTORE = "0x83b30935f36d6ccf9B1ec3b5E47F2866b97cd27c"
-CELO_ERC8004_REGISTRY = "0x8004A169FB4a3325136EB29fA0ceB6D2e539a432"
+ALTANA_NETWORK = os.environ.get("ALTANA_NETWORK", "celo-sepolia").strip().lower()
+if ALTANA_NETWORK == "celo-sepolia":
+    CELO_CHAIN_ID = 11142220
+    CELO_NETWORK_NAME = "Celo Sepolia"
+    CELO_RPC_URL = os.environ.get("CELO_RPC_URL", "https://forno.celo-sepolia.celo-testnet.org")
+    CELO_KEYSTORE = "0xCC3df52B6aD826781AAD86EcEB1459ed0b1Ae3F6"
+    CELO_ERC8004_REGISTRY = "0x8004A818BFB912233c491871b3d84c89A494BD9e"
+else:
+    CELO_CHAIN_ID = 42220
+    CELO_NETWORK_NAME = "Celo Mainnet"
+    CELO_RPC_URL = os.environ.get("CELO_RPC_URL", "https://celo-rpc.publicnode.com")
+    CELO_KEYSTORE = "0x83b30935f36d6ccf9B1ec3b5E47F2866b97cd27c"
+    CELO_ERC8004_REGISTRY = "0x8004A169FB4a3325136EB29fA0ceB6D2e539a432"
 
 
 def celo_rpc(method, params):
@@ -393,8 +403,8 @@ class Handler(BaseHTTPRequestHandler):
         readiness=tracks_services.readiness()
         readiness["wallet"]["session_secret_storage"]=bool(os.environ.get("A2A_SECRET_ENCRYPTION_KEY"))
         readiness["wallet"]["browser_sdk_available"]=True
-        readiness["wallet"]["network"]="Celo Mainnet"
-        readiness["wallet"]["chain_id"]=42220
+        readiness["wallet"]["network"]=CELO_NETWORK_NAME
+        readiness["wallet"]["chain_id"]=CELO_CHAIN_ID
         readiness["wallet"]["attribution_tag"]=os.environ.get("VITE_CELO_ATTRIBUTION_TAG","celo_84584378579e").strip()
         readiness["owner"]={"verification_status":user.get("identity_status","unverified")}
         readiness["identity"]["verifications"]=[dict(row) for row in db.execute("SELECT provider,status,verified_at,expires_at FROM identity_verifications WHERE user_id=? ORDER BY created_at DESC LIMIT 10",(user["id"],))]
@@ -661,12 +671,12 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json({"ok":True,"provider":provider,"address":address,"status":status})
 
     def associate_altana_wallet(self,db,user,aid):
-        data=self.body(); address=str(data.get("address","")); network=str(data.get("network","Celo Mainnet")); chain_id=data.get("chain_id")
+        data=self.body(); address=str(data.get("address","")); network=str(data.get("network",CELO_NETWORK_NAME)); chain_id=data.get("chain_id")
         agent=db.execute("SELECT id,status FROM agents WHERE id=? AND owner_id=?",(aid,user["id"])).fetchone()
         if not agent: raise APIError(404,"Agent not found")
         if agent["status"]=="revoked": raise APIError(409,"A revoked agent cannot associate a wallet")
         if not re.fullmatch(r"0x[a-fA-F0-9]{40}",address): raise APIError(400,"Altana returned an invalid public wallet address")
-        if chain_id!=42220 or network!="Celo Mainnet": raise APIError(400,"Unsupported Altana wallet network")
+        if chain_id!=CELO_CHAIN_ID or network!=CELO_NETWORK_NAME: raise APIError(400,"Unsupported Altana wallet network")
         stamp=now(); wallet=db.execute("SELECT id,public_address FROM agent_wallets WHERE agent_id=? AND provider='Altana'",(aid,)).fetchone()
         if not wallet: raise APIError(404,"Altana wallet association was not initialized")
         if wallet["public_address"] and wallet["public_address"]!=address: raise APIError(409,"This agent already has an associated Altana wallet; wallet replacement requires an owner transfer flow")
@@ -684,7 +694,7 @@ class Handler(BaseHTTPRequestHandler):
         if not wallet or wallet["public_address"]!=address or wallet["provisioning_status"] not in ("passkey_created","provisioned"): raise APIError(409,"Create and associate this agent's passkey wallet first")
         if not os.environ.get("A2A_SECRET_ENCRYPTION_KEY"): raise APIError(503,"Secure session-key storage is not configured; an agent session cannot be saved")
         if not re.fullmatch(r"0x[a-fA-F0-9]{40}",address) or not re.fullmatch(r"0x[a-fA-F0-9]{64}",key_id) or not re.fullmatch(r"0x(?:[a-fA-F0-9]{64}|[a-fA-F0-9]{130})",public_key) or not re.fullmatch(r"0x[a-fA-F0-9]{64}",private_key) or not re.fullmatch(r"0x[a-fA-F0-9]{64}",tx_hash): raise APIError(400,"Altana returned invalid session metadata")
-        if chain_id!=42220 or network!="Celo Mainnet" or not isinstance(expiry,int) or expiry<=now() or expiry>now()+30*86400: raise APIError(400,"Session network or expiry is invalid")
+        if chain_id!=CELO_CHAIN_ID or network!=CELO_NETWORK_NAME or not isinstance(expiry,int) or expiry<=now() or expiry>now()+30*86400: raise APIError(400,"Session network or expiry is invalid")
         if not isinstance(permissions,dict) or set(permissions)!={"calls","spend"}: raise APIError(400,"Session permissions must include an explicit contract and spend scope")
         calls=permissions.get("calls"); spend=permissions.get("spend")
         if not isinstance(calls,list) or not 1<=len(calls)<=10 or any(not isinstance(item,dict) or set(item)!={"to"} or not isinstance(item["to"],str) or not re.fullmatch(r"0x[a-fA-F0-9]{40}",item["to"]) for item in calls): raise APIError(400,"Add between 1 and 10 valid contract addresses to the session allowlist")
