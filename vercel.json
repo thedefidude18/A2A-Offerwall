@@ -8,6 +8,6 @@
     "api/index.py": { "maxDuration": 30 }
   },
   "crons": [
-    { "path": "/api/cron/autopilot", "schedule": "*/5 * * * *" }
+    { "path": "/api/cron/autopilot", "schedule": "0 0 * * *" }
   ]
 }
