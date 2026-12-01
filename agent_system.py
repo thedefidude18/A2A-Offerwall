@@ -19,6 +19,7 @@ import urllib.parse
 from typing import Callable
 
 from cryptography.fernet import Fernet, InvalidToken
+from db_compat import table_columns
 
 
 SCHEMA_VERSION = 2
@@ -65,7 +66,7 @@ def migrate(db):
         },
     }
     for table, columns in additions.items():
-        existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        existing = table_columns(db, table)
         for name, definition in columns.items():
             if name not in existing:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
@@ -105,6 +106,21 @@ def migrate(db):
       created_at INTEGER NOT NULL,
       PRIMARY KEY(agent_id,capability_key)
     );
+    CREATE TABLE IF NOT EXISTS identity_verifications(
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      provider TEXT NOT NULL,
+      provider_reference TEXT NOT NULL,
+      proof_reference TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL CHECK(status IN ('pending','verified','failed','expired','revoked')),
+      verified_at INTEGER,
+      expires_at INTEGER,
+      metadata TEXT NOT NULL DEFAULT '{}',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      UNIQUE(provider,provider_reference)
+    );
+    CREATE INDEX IF NOT EXISTS identity_verifications_owner_idx ON identity_verifications(user_id,status,created_at DESC);
     CREATE TABLE IF NOT EXISTS agent_ownership(
       id TEXT PRIMARY KEY,
       agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -157,21 +173,6 @@ def migrate(db):
       UNIQUE(agent_id,idempotency_key)
     );
     CREATE INDEX IF NOT EXISTS agent_spending_owner_idx ON agent_spending_authorizations(owner_id,agent_id,created_at DESC);
-    CREATE TABLE IF NOT EXISTS identity_verifications(
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      provider TEXT NOT NULL,
-      provider_reference TEXT NOT NULL,
-      proof_reference TEXT NOT NULL DEFAULT '',
-      status TEXT NOT NULL CHECK(status IN ('pending','verified','failed','expired','revoked')),
-      verified_at INTEGER,
-      expires_at INTEGER,
-      metadata TEXT NOT NULL DEFAULT '{}',
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL,
-      UNIQUE(provider,provider_reference)
-    );
-    CREATE INDEX IF NOT EXISTS identity_verifications_owner_idx ON identity_verifications(user_id,status,created_at DESC);
     CREATE TABLE IF NOT EXISTS wallet_sessions(
       id TEXT PRIMARY KEY,
       agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -270,10 +271,10 @@ def migrate(db):
 
     for table, columns in {
         "agent_ownership": {"verification_id": "TEXT REFERENCES identity_verifications(id)", "ownership_status": "TEXT NOT NULL DEFAULT 'active'"},
-        "agent_wallets": {"asset_support": "TEXT NOT NULL DEFAULT '[]'", "receiving_address": "TEXT NOT NULL DEFAULT ''", "session_status": "TEXT NOT NULL DEFAULT 'not_configured'"},
-        "wallet_sessions": {"idempotency_key": "TEXT NOT NULL DEFAULT ''", "failure_reason": "TEXT NOT NULL DEFAULT ''"},
+        "agent_wallets": {"asset_support": "TEXT NOT NULL DEFAULT '[]'", "receiving_address": "TEXT NOT NULL DEFAULT ''", "session_status": "TEXT NOT NULL DEFAULT 'not_configured'", "erc8004_agent_id": "TEXT NOT NULL DEFAULT ''", "erc8004_status": "TEXT NOT NULL DEFAULT 'not_registered'"},
+        "wallet_sessions": {"idempotency_key": "TEXT NOT NULL DEFAULT ''", "failure_reason": "TEXT NOT NULL DEFAULT ''", "session_secret_reference": "TEXT NOT NULL DEFAULT ''", "session_metadata": "TEXT NOT NULL DEFAULT '{}'"},
     }.items():
-        existing = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        existing = table_columns(db, table)
         for name, definition in columns.items():
             if name not in existing:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
@@ -451,6 +452,6 @@ def decrypt_secret(ciphertext: bytes) -> str:
     if cipher is None:
         raise RuntimeError("Secure connector credential storage is not configured")
     try:
-        return cipher.decrypt(ciphertext).decode("utf-8")
+        return cipher.decrypt(bytes(ciphertext)).decode("utf-8")
     except (InvalidToken, UnicodeDecodeError) as exc:
         raise RuntimeError("Stored connector credential could not be decrypted") from exc

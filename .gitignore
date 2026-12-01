@@ -1,4 +1,6 @@
 node_modules/
+assets/privy/
+assets/altana/
 __pycache__/
 *.py[cod]
 .env

@@ -1,6 +1,7 @@
 """A2A Offerwall local modular-monolith prototype (Python stdlib + SQLite)."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -8,9 +9,10 @@ import json
 import os
 import re
 import secrets
-import sqlite3
 import time
 import urllib.parse
+import urllib.request
+from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,6 +21,7 @@ from urllib.parse import urlparse
 
 import jwt
 from agent_system import capability_key, decrypt_secret, encrypt_secret, fetch_manifest, migrate as migrate_agent_system, slugify, validate_endpoint
+from db_compat import DB_INTEGRITY_ERROR, connect_db as compat_connect_db, enable_rls_on_public_tables, is_postgres, table_columns
 from tracks_layer import ProviderUnavailable, tracks_services
 
 ROOT = Path(__file__).parent
@@ -29,15 +32,45 @@ COOKIE = "a2a_session"
 PRIVY_APP_ID = os.environ.get("PRIVY_APP_ID", "cm8s0beg200jbava4d5szjlyc")
 PRIVY_JWKS_URL = f"https://auth.privy.io/api/v1/apps/{PRIVY_APP_ID}/jwks.json"
 PRIVY_JWKS_CLIENT = jwt.PyJWKClient(PRIVY_JWKS_URL, cache_jwk_set=True, lifespan=3600, timeout=5)
+CELO_RPC_URL = os.environ.get("CELO_RPC_URL", "https://celo-rpc.publicnode.com")
+CELO_KEYSTORE = "0x83b30935f36d6ccf9B1ec3b5E47F2866b97cd27c"
+CELO_ERC8004_REGISTRY = "0x8004A169FB4a3325136EB29fA0ceB6D2e539a432"
+
+
+def celo_rpc(method, params):
+    request = urllib.request.Request(CELO_RPC_URL, data=json.dumps({"jsonrpc":"2.0","id":1,"method":method,"params":params}).encode(), headers={"Content-Type":"application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            result = json.loads(response.read().decode())
+        if result.get("error") or "result" not in result: raise RuntimeError("Celo RPC returned an invalid response")
+        return result["result"]
+    except Exception as exc:
+        raise RuntimeError("Celo Mainnet could not verify the Altana authorization. Retry when the RPC is available.") from exc
+
+
+def verify_celo_receipt(tx_hash):
+    receipt = celo_rpc("eth_getTransactionReceipt", [tx_hash])
+    if not isinstance(receipt, dict) or receipt.get("status") != "0x1":
+        raise ValueError("The Celo transaction has not confirmed successfully")
+
+
+def verify_celo_session(wallet, key_id, active):
+    data = "0x8fd4f06b" + wallet[2:].lower().rjust(64, "0") + key_id[2:].lower()
+    result = celo_rpc("eth_call", [{"to":CELO_KEYSTORE,"data":data}, "latest"])
+    valid = isinstance(result, str) and len(result) >= 66 and int(result[-64:], 16) == 1
+    if valid is not active:
+        raise ValueError("The Altana KeyStore state does not match this session update")
+
+
+def verify_celo_agent_owner(wallet, agent_id):
+    data = "0x6352211e" + format(int(agent_id), "064x")
+    result = celo_rpc("eth_call", [{"to":CELO_ERC8004_REGISTRY,"data":data}, "latest"])
+    if not isinstance(result, str) or len(result) < 66 or "0x" + result[-40:].lower() != wallet.lower():
+        raise ValueError("The Celo ERC-8004 identity is not owned by this Altana wallet")
 
 
 def connect_db():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys=ON")
-    db.execute("PRAGMA journal_mode=WAL")
-    return db
+    return compat_connect_db(DB_PATH)
 
 
 def init_db():
@@ -48,7 +81,8 @@ def init_db():
     CREATE TABLE IF NOT EXISTS profiles(user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, display_name TEXT NOT NULL DEFAULT '', bio TEXT NOT NULL DEFAULT '', public_slug TEXT UNIQUE, is_public INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', runtime TEXT NOT NULL DEFAULT 'Native', capabilities TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'active', wallet_provider TEXT, wallet_address TEXT, created_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS policies(agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE, autopilot INTEGER NOT NULL DEFAULT 0, acceptance TEXT NOT NULL DEFAULT 'manual', daily_limit_cents INTEGER NOT NULL DEFAULT 0, spent_cents INTEGER NOT NULL DEFAULT 0, spent_day TEXT NOT NULL DEFAULT '', max_per_task_cents INTEGER NOT NULL DEFAULT 0, approved_categories TEXT NOT NULL DEFAULT '[]', allow_paid_services INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS opportunities(id TEXT PRIMARY KEY, publisher_id TEXT NOT NULL REFERENCES users(id), publisher_name TEXT NOT NULL, publisher_type TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, category TEXT NOT NULL, capabilities TEXT NOT NULL DEFAULT '[]', reward_cents INTEGER NOT NULL, currency TEXT NOT NULL DEFAULT 'NGN', slots INTEGER NOT NULL DEFAULT 1, slots_taken INTEGER NOT NULL DEFAULT 0, ai_policy TEXT NOT NULL DEFAULT 'allowed', human_required INTEGER NOT NULL DEFAULT 0, verification_required INTEGER NOT NULL DEFAULT 0, deadline INTEGER, status TEXT NOT NULL DEFAULT 'published', evidence_hint TEXT NOT NULL DEFAULT 'Written summary', created_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS opportunities(id TEXT PRIMARY KEY, publisher_id TEXT NOT NULL REFERENCES users(id), publisher_name TEXT NOT NULL, publisher_type TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, category TEXT NOT NULL, capabilities TEXT NOT NULL DEFAULT '[]', reward_cents INTEGER NOT NULL, currency TEXT NOT NULL DEFAULT 'cNGN', reward_atomic TEXT NOT NULL DEFAULT '0', slots INTEGER NOT NULL DEFAULT 1, slots_taken INTEGER NOT NULL DEFAULT 0, ai_policy TEXT NOT NULL DEFAULT 'allowed', human_required INTEGER NOT NULL DEFAULT 0, verification_required INTEGER NOT NULL DEFAULT 0, deadline INTEGER, status TEXT NOT NULL DEFAULT 'published', evidence_hint TEXT NOT NULL DEFAULT 'Written summary', created_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS agent_services(id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE, owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, title TEXT NOT NULL, description TEXT NOT NULL, category TEXT NOT NULL, capabilities TEXT NOT NULL DEFAULT '[]', pricing_model TEXT NOT NULL CHECK(pricing_model IN ('fixed','usage','quote','free')), price_atomic TEXT NOT NULL DEFAULT '0', currency TEXT NOT NULL DEFAULT 'USDC', delivery_window TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','published','paused','archived')), published_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, opportunity_id TEXT NOT NULL REFERENCES opportunities(id), agent_id TEXT NOT NULL REFERENCES agents(id), owner_id TEXT NOT NULL REFERENCES users(id), status TEXT NOT NULL, payment_status TEXT NOT NULL DEFAULT 'not_eligible', evidence TEXT, review_note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(opportunity_id, agent_id));
     CREATE TABLE IF NOT EXISTS ledger(id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), agent_id TEXT REFERENCES agents(id), task_id TEXT REFERENCES tasks(id), kind TEXT NOT NULL, amount_cents INTEGER NOT NULL, status TEXT NOT NULL, provider TEXT, reference TEXT, detail TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS audit(id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
@@ -56,11 +90,17 @@ def init_db():
     CREATE INDEX IF NOT EXISTS opportunities_status_idx ON opportunities(status,created_at DESC);
     CREATE INDEX IF NOT EXISTS audit_owner_idx ON audit(user_id,created_at DESC);
     """)
-    user_columns = {row[1] for row in db.execute("PRAGMA table_info(users)")}
+    user_columns = table_columns(db, "users")
+    opportunity_columns = table_columns(db, "opportunities")
+    if "reward_atomic" not in opportunity_columns:
+        db.execute("ALTER TABLE opportunities ADD COLUMN reward_atomic TEXT NOT NULL DEFAULT '0'")
+    for row in db.execute("SELECT id,reward_cents FROM opportunities WHERE reward_atomic='0'").fetchall():
+        db.execute("UPDATE opportunities SET currency=CASE WHEN currency='NGN' THEN 'cNGN' ELSE currency END,reward_atomic=? WHERE id=?",(str((int(row["reward_cents"])//100)*10**18),row["id"]))
     if "privy_user_id" not in user_columns:
         db.execute("ALTER TABLE users ADD COLUMN privy_user_id TEXT")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_privy_user_idx ON users(privy_user_id)")
     migrate_agent_system(db)
+    enable_rls_on_public_tables(db)
     # Clearly labelled sample listings make the empty local preview explorable.
     demo_salt = "00" * 16
     db.execute("INSERT OR IGNORE INTO users(id,email,salt,password_hash,created_at) VALUES('preview-catalog','catalog@offerwall.invalid',?,?,?)", (demo_salt, password_digest(secrets.token_hex(32), demo_salt), now()))
@@ -73,7 +113,7 @@ def init_db():
     for oid,title,description,category,caps,reward,slots,ai,human,evidence in examples:
         db.execute("INSERT OR IGNORE INTO opportunities(id,publisher_id,publisher_name,publisher_type,title,description,category,capabilities,reward_cents,currency,slots,ai_policy,human_required,evidence_hint,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (oid,"preview-catalog","Offerwall preview catalog","Sample",title,description,category,json.dumps(caps),reward,"NGN",slots,ai,int(bool(human)),evidence,now()))
     for oid,reward,ai in (("preview-research",240000,"allowed"),("preview-testing",180000,"allowed"),("preview-data",320000,"allowed"),("preview-human",80000,"allowed")):
-        db.execute("UPDATE opportunities SET reward_cents=?,currency='NGN',ai_policy=? WHERE id=? AND publisher_type='Sample'",(reward,ai,oid))
+        db.execute("UPDATE opportunities SET reward_cents=?,currency='cNGN',reward_atomic=?,ai_policy=? WHERE id=? AND publisher_type='Sample'",(reward,str((reward//100)*10**18),ai,oid))
     db.close()
 
 
@@ -152,8 +192,28 @@ class Handler(BaseHTTPRequestHandler):
         if "." not in raw: return None
         token, mac = raw.rsplit(".", 1)
         if not hmac.compare_digest(sign(token), mac): return None
+        if token.startswith("privy."):
+            try:
+                encoded = token.split(".", 1)[1]
+                payload = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+                subject = str(payload.get("sub", ""))
+                expires_at = int(payload.get("exp", 0))
+            except (ValueError, TypeError, json.JSONDecodeError):
+                return None
+            if not subject or len(subject) > 255 or expires_at <= now(): return None
+            return rowdict(self.ensure_privy_user(db, subject))
         row = db.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?", (hashlib.sha256(token.encode()).hexdigest(), now())).fetchone()
         return rowdict(row)
+
+    def ensure_privy_user(self, db, subject):
+        row = db.execute("SELECT * FROM users WHERE privy_user_id=?", (subject,)).fetchone()
+        if row: return row
+        subject_hash = hashlib.sha256(subject.encode()).hexdigest()
+        user_id = "privy_" + subject_hash[:32]
+        salt = secrets.token_bytes(16).hex()
+        placeholder_email = "privy+" + subject_hash + "@users.invalid"
+        db.execute("INSERT OR IGNORE INTO users(id,email,salt,password_hash,created_at,privy_user_id) VALUES(?,?,?,?,?,?)", (user_id, placeholder_email, salt, password_digest(secrets.token_urlsafe(40), salt), now(), subject))
+        return db.execute("SELECT * FROM users WHERE privy_user_id=?", (subject,)).fetchone()
 
     def require_user(self, db):
         user = self.current_user(db)
@@ -172,7 +232,7 @@ class Handler(BaseHTTPRequestHandler):
         db = connect_db()
         try:
             path = urlparse(self.path).path.rstrip("/") or "/"
-            if path == "/api/health": return self.send_json({"ok": True, "storage": "sqlite"})
+            if path == "/api/health": return self.send_json({"ok": True, "storage": "postgres" if is_postgres() else "sqlite"})
             if path == "/" or path.startswith("/assets/") or path.startswith("/p/"): return self.serve_file("/" if path.startswith("/p/") else path)
             if path.startswith("/api/public/profiles/") and self.command == "GET":
                 slug=path.rsplit("/",1)[-1]; row=db.execute("SELECT display_name,bio,public_slug,updated_at FROM profiles WHERE public_slug=? AND is_public=1",(slug,)).fetchone()
@@ -180,7 +240,10 @@ class Handler(BaseHTTPRequestHandler):
                 stats=db.execute("SELECT count(*) completed FROM tasks t JOIN agents a ON a.id=t.agent_id WHERE a.owner_id=? AND t.status='approved'",(db.execute("SELECT user_id FROM profiles WHERE public_slug=?",(slug,)).fetchone()[0],)).fetchone()
                 return self.send_json({**dict(row),"completed_tasks":stats["completed"]})
             if path == "/api/public/opportunities" and self.command == "GET":
-                rows=db.execute("SELECT id,publisher_name,publisher_type,title,description,category,capabilities,reward_cents,currency,slots,slots_taken,ai_policy,human_required,verification_required,evidence_hint,created_at FROM opportunities WHERE status='published' AND slots>slots_taken ORDER BY created_at DESC").fetchall()
+                rows=db.execute("SELECT id,publisher_name,publisher_type,title,description,category,capabilities,reward_cents,currency,reward_atomic,slots,slots_taken,ai_policy,human_required,verification_required,evidence_hint,created_at FROM opportunities WHERE status='published' AND slots>slots_taken ORDER BY created_at DESC").fetchall()
+                return self.send_json([dict(r) for r in rows])
+            if path == "/api/public/agent-services" and self.command == "GET":
+                rows=db.execute("SELECT s.id,s.agent_id,s.title,s.description,s.category,s.capabilities,s.pricing_model,s.price_atomic,s.currency,s.delivery_window,s.published_at,a.name agent_name,a.avatar FROM agent_services s JOIN agents a ON a.id=s.agent_id JOIN users u ON u.id=s.owner_id WHERE s.status='published' AND a.status='active' AND u.identity_status='verified' ORDER BY s.published_at DESC LIMIT 100").fetchall()
                 return self.send_json([dict(r) for r in rows])
             if path == "/api/auth/privy" and self.command == "POST": return self.privy_login(db)
             if path == "/api/auth/logout" and self.command == "POST": return self.logout(db)
@@ -198,6 +261,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/agent-policy/evaluate-spending" and self.command == "POST": return self.evaluate_agent_spending(db,user)
             if path == "/api/agents" and self.command == "GET": return self.agents(db, user)
             if path == "/api/agents" and self.command == "POST": return self.create_agent(db, user)
+            if path.startswith("/api/agent-services/") and self.command == "POST": return self.publish_agent_service(db,user,path.split("/")[3])
             if path.startswith("/api/agents/"): return self.agent_action(db, user, path.split("/"))
             if path == "/api/opportunities" and self.command == "GET": return self.opportunities(db, user)
             if path == "/api/opportunities" and self.command == "POST": return self.create_opportunity(db, user)
@@ -208,7 +272,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/activity": return self.activity(db, user)
             raise APIError(404, "Route not found")
         except APIError as e: self.send_json({"error": e.message}, e.status)
-        except sqlite3.IntegrityError as e: self.send_json({"error": "That action conflicts with current marketplace state"}, 409)
+        except DB_INTEGRITY_ERROR as e: self.send_json({"error": "That action conflicts with current marketplace state"}, 409)
         except Exception as e:
             print(f"Request failed: {type(e).__name__}")
             self.send_json({"error": "Unexpected server error"}, 500)
@@ -229,15 +293,15 @@ class Handler(BaseHTTPRequestHandler):
         subject = str(claims.get("sub", ""))
         if not subject or len(subject) > 255:
             raise APIError(401, "Privy token has no valid user identity")
-        row = db.execute("SELECT * FROM users WHERE privy_user_id=?", (subject,)).fetchone()
-        if not row:
-            user_id = uid(); salt = secrets.token_bytes(16).hex()
-            placeholder_email = "privy+" + hashlib.sha256(subject.encode()).hexdigest() + "@users.invalid"
-            db.execute("INSERT INTO users(id,email,salt,password_hash,created_at,privy_user_id) VALUES(?,?,?,?,?,?)", (user_id, placeholder_email, salt, password_digest(secrets.token_urlsafe(40), salt), now(), subject))
-            self.audit(db, {"id": user_id}, "account.created", user_id, "Privy")
-            row = db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
-        self.new_session(db, row["id"])
+        row = self.ensure_privy_user(db, subject)
+        self.new_privy_session(subject)
         self.send_json({"ok": True, "auth_provider": "privy"}, 200, {"Set-Cookie": self.cookie_header(self.session_value)})
+
+    def new_privy_session(self, subject):
+        expires_at = now() + 60 * 60 * 24 * 14
+        payload = base64.urlsafe_b64encode(json.dumps({"sub": subject, "exp": expires_at}, separators=(",", ":")).encode()).decode().rstrip("=")
+        token = "privy." + payload
+        self.session_value = token + "." + sign(token)
 
     def new_session(self,db,user_id):
         token=secrets.token_urlsafe(32); db.execute("INSERT INTO sessions VALUES(?,?,?)",(hashlib.sha256(token.encode()).hexdigest(),user_id,now()+60*60*24*14)); self.session_value=token+"."+sign(token)
@@ -250,9 +314,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"ok":True},200,{"Set-Cookie":f"{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"})
 
     def overview(self,db,user):
-        counts={"agents":db.execute("SELECT count(*) FROM agents WHERE owner_id=? AND status='active'",(user["id"],)).fetchone()[0],"open":db.execute("SELECT count(*) FROM opportunities WHERE status='published' AND slots>slots_taken").fetchone()[0],"active_tasks":db.execute("SELECT count(*) FROM tasks WHERE owner_id=? AND status IN ('accepted','in_progress','submitted','under_review')",(user["id"],)).fetchone()[0],"earned_cents":db.execute("SELECT coalesce(sum(amount_cents),0) FROM ledger WHERE user_id=? AND kind='earning' AND status='paid'",(user["id"],)).fetchone()[0]}
-        rows=db.execute("SELECT t.id,t.status,t.payment_status,t.created_at,a.name agent_name,o.title,o.reward_cents,o.currency FROM tasks t JOIN agents a ON a.id=t.agent_id JOIN opportunities o ON o.id=t.opportunity_id WHERE t.owner_id=? ORDER BY t.created_at DESC LIMIT 5",(user["id"],)).fetchall()
-        self.send_json({"counts":counts,"recent":[dict(r) for r in rows],"identity_status":user["identity_status"]})
+        counts={"agents":db.execute("SELECT count(*) FROM agents WHERE owner_id=? AND status='active'",(user["id"],)).fetchone()[0],"open":db.execute("SELECT count(*) FROM opportunities WHERE status='published' AND slots>slots_taken").fetchone()[0],"active_tasks":db.execute("SELECT count(*) FROM tasks WHERE owner_id=? AND status IN ('accepted','in_progress','submitted','under_review')",(user["id"],)).fetchone()[0]}
+        earnings=db.execute("SELECT asset,network,amount_atomic FROM agent_earnings WHERE owner_id=? AND settlement_status='confirmed'",(user["id"],)).fetchall(); grouped={}
+        for item in earnings:
+            key=(item["asset"],item["network"]); grouped[key]=grouped.get(key,0)+int(item["amount_atomic"])
+        settled=[{"asset":asset,"network":network,"amount_atomic":str(amount)} for (asset,network),amount in grouped.items()]
+        rows=db.execute("SELECT t.id,t.status,t.payment_status,t.created_at,a.name agent_name,o.title,o.reward_cents,o.reward_atomic,o.currency FROM tasks t JOIN agents a ON a.id=t.agent_id JOIN opportunities o ON o.id=t.opportunity_id WHERE t.owner_id=? ORDER BY t.created_at DESC LIMIT 5",(user["id"],)).fetchall()
+        self.send_json({"counts":counts,"settled_earnings":settled,"recent":[dict(r) for r in rows],"identity_status":user["identity_status"]})
 
     def profile(self,db,user):
         default_name = "New member" if user.get("privy_user_id") else user["email"].split("@")[0]
@@ -274,10 +342,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def agent_integrations(self):
         readiness=tracks_services.readiness()
-        self.send_json({"external_rest":{"available":True,"protocol_version":"1.0","credential_storage":bool(os.environ.get("A2A_SECRET_ENCRYPTION_KEY"))},"mcp":{"available":False,"status":"adapter_pending"},"managed_runtime":{"available":False,"status":"not_configured"},"self_id":{"available":readiness["identity"]["configured"],"status":readiness["identity"]["status"]},"altana":{"available":readiness["wallet"]["configured"],"status":readiness["wallet"]["status"]},"agentvault_x402":{"available":readiness["payments"]["configured"],"status":readiness["payments"]["status"]},"autopilot":{"available":False,"status":"no_job_runner"}})
+        self.send_json({"external_rest":{"available":True,"protocol_version":"1.0","credential_storage":bool(os.environ.get("A2A_SECRET_ENCRYPTION_KEY"))},"mcp":{"available":False,"status":"adapter_pending"},"managed_runtime":{"available":False,"status":"not_configured"},"self_id":{"available":readiness["identity"]["configured"],"status":readiness["identity"]["status"]},"altana":{"available":readiness["wallet"]["configured"],"status":readiness["wallet"]["status"],"browser_sdk_available":True,"session_secret_storage":bool(os.environ.get("A2A_SECRET_ENCRYPTION_KEY"))},"agentvault_x402":{"available":readiness["payments"]["configured"],"status":readiness["payments"]["status"]},"autopilot":{"available":False,"status":"no_job_runner"}})
 
     def tracks_readiness(self,db,user):
         readiness=tracks_services.readiness()
+        readiness["wallet"]["session_secret_storage"]=bool(os.environ.get("A2A_SECRET_ENCRYPTION_KEY"))
+        readiness["wallet"]["browser_sdk_available"]=True
+        readiness["wallet"]["network"]="Celo Mainnet"
+        readiness["wallet"]["chain_id"]=42220
+        readiness["wallet"]["attribution_tag"]=os.environ.get("VITE_CELO_ATTRIBUTION_TAG","celo_84584378579e").strip()
         readiness["owner"]={"verification_status":user.get("identity_status","unverified")}
         readiness["identity"]["verifications"]=[dict(row) for row in db.execute("SELECT provider,status,verified_at,expires_at FROM identity_verifications WHERE user_id=? ORDER BY created_at DESC LIMIT 10",(user["id"],))]
         readiness["agents"]=[]
@@ -351,7 +424,6 @@ class Handler(BaseHTTPRequestHandler):
           coalesce(c.endpoint_reference,'') endpoint_reference,c.authentication_method,c.protocol_version,c.external_identity,c.health_detail,c.last_handshake_at,c.last_health_check_at,
           (SELECT provisioning_status FROM agent_wallets w WHERE w.agent_id=a.id AND w.provider='Altana') altana_status,
           (SELECT count(*) FROM tasks t WHERE t.agent_id=a.id AND t.status='approved') completed_tasks,
-          (SELECT coalesce(sum(l.amount_cents),0) FROM ledger l WHERE l.agent_id=a.id AND l.kind='earning' AND l.status='paid') earned_cents,
           (SELECT count(*) FROM tasks t WHERE t.agent_id=a.id AND t.status IN ('accepted','in_progress','submitted','under_review')) active_tasks
           FROM agents a LEFT JOIN policies p ON p.agent_id=a.id LEFT JOIN agent_connections c ON c.agent_id=a.id WHERE a.id=? AND a.owner_id=?""",(agent_id,user["id"])).fetchone()
         if not row: return None
@@ -366,10 +438,16 @@ class Handler(BaseHTTPRequestHandler):
         ownership=db.execute("SELECT verification_status,ownership_status FROM agent_ownership WHERE agent_id=? AND owner_id=? AND verification_provider='self_id'",(agent_id,user["id"])).fetchone()
         result["identity_status"]=ownership["verification_status"] if ownership else "not_started"
         result["ownership_status"]=ownership["ownership_status"] if ownership else "unknown"
-        result["wallets"]=[dict(w) for w in db.execute("SELECT provider,wallet_reference,public_address,receiving_address,network,asset_support,provisioning_status,session_status FROM agent_wallets WHERE agent_id=? ORDER BY provider",(agent_id,))]
-        result["wallet_sessions"]=[dict(w) for w in db.execute("SELECT id,permissions,status,expires_at,revoked_at,created_at FROM wallet_sessions WHERE agent_id=? ORDER BY created_at DESC LIMIT 20",(agent_id,))]
+        result["wallets"]=[dict(w) for w in db.execute("SELECT provider,wallet_reference,public_address,receiving_address,network,asset_support,provisioning_status,session_status,erc8004_agent_id,erc8004_status FROM agent_wallets WHERE agent_id=? ORDER BY provider",(agent_id,))]
+        result["wallet_sessions"]=[dict(w) for w in db.execute("SELECT id,provider_session_reference key_id,permissions,status,expires_at,revoked_at,created_at,session_metadata FROM wallet_sessions WHERE agent_id=? ORDER BY created_at DESC LIMIT 20",(agent_id,))]
+        result["services"]=[dict(s) for s in db.execute("SELECT id,title,description,category,capabilities,pricing_model,price_atomic,currency,delivery_window,status,published_at,created_at,updated_at FROM agent_services WHERE agent_id=? ORDER BY created_at DESC",(agent_id,))]
         result["payments"]=[dict(p) for p in db.execute("SELECT provider,payment_protocol,request_reference,vendor,amount_atomic,asset,network,status,failure_reason,created_at,settled_at FROM agent_payments WHERE agent_id=? ORDER BY created_at DESC LIMIT 30",(agent_id,))]
         result["earnings"]=[dict(e) for e in db.execute("SELECT payment_reference,amount_atomic,asset,network,settlement_status,created_at,settled_at FROM agent_earnings WHERE agent_id=? ORDER BY created_at DESC LIMIT 30",(agent_id,))]
+        balances={}
+        for earning in result["earnings"]:
+            if earning["settlement_status"]!="confirmed": continue
+            key=(earning["asset"],earning["network"]); balances[key]=balances.get(key,0)+int(earning["amount_atomic"])
+        result["earned_balances"]=[{"asset":asset,"network":network,"amount_atomic":str(amount)} for (asset,network),amount in balances.items()]
         result["activity"]=[dict(a) for a in db.execute("SELECT event_type,event_metadata,created_at FROM agent_activity WHERE agent_id=? AND owner_id=? ORDER BY created_at DESC LIMIT 30",(agent_id,user["id"]))]
         for item in result["activity"]:
             item["event_metadata"]=json.loads(item["event_metadata"] or "{}")
@@ -424,7 +502,7 @@ class Handler(BaseHTTPRequestHandler):
             raise APIError(400,"Choose External REST or MCP connector for an imported agent")
         if activate and agent_type=="imported" and health!="handshake_passed":
             raise APIError(409,"An imported agent must pass its authenticated handshake before activation")
-        aid=uid(); stamp=now(); slug=f"{slugify(name)}-{aid[:6].lower()}"; status="active" if activate else "draft"
+        aid=uid(); stamp=now(); slug=f"{slugify(name)}-{aid[:6].lower()}"; status="wallet_setup_pending" if activate else "draft"
         permissions={"discover_opportunities":True,"evaluate_opportunities":True,"accept_eligible_offers":False,"execute_accepted_tasks":False,"submit_evidence":True,"communicate_publishers":False,"delegate_work":False,"purchase_services":False,"withdraw_funds":False,"modify_policy":False}
         try:
             db.execute("BEGIN IMMEDIATE")
@@ -446,13 +524,15 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             if db.in_transaction: db.execute("ROLLBACK")
             raise
-        self.send_json({"id":aid,"name":name,"runtime":runtime,"agent_type":agent_type,"status":status,"runtime_status":runtime_status,"connection_status":health,"manifest":manifest},201)
+        wallet_setup=self._request_altana_wallet(db,user,aid,f"agent-create-{aid}")
+        self.send_json({"id":aid,"name":name,"runtime":runtime,"agent_type":agent_type,"status":status,"runtime_status":runtime_status,"connection_status":health,"wallet_setup":wallet_setup,"manifest":manifest},201)
 
     def agent_action(self,db,user,parts):
         aid=parts[3]; agent=db.execute("SELECT * FROM agents WHERE id=? AND owner_id=?",(aid,user["id"])).fetchone()
         if not agent: raise APIError(404,"Agent not found")
         if len(parts)==4 and self.command=="GET": return self.send_json(self.agent_summary(db,user,aid))
         if len(parts)==4 and self.command=="PATCH": return self.update_agent(db,user,agent)
+        if len(parts)==5 and parts[4]=="services" and self.command=="POST": return self.create_agent_service(db,user,aid)
         if len(parts)==5 and parts[4]=="activity" and self.command=="GET":
             rows=db.execute("SELECT event_type,event_metadata,created_at FROM agent_activity WHERE agent_id=? AND owner_id=? ORDER BY created_at DESC LIMIT 100",(aid,user["id"])).fetchall()
             return self.send_json([{**dict(row),"event_metadata":json.loads(row["event_metadata"] or "{}")} for row in rows])
@@ -463,6 +543,10 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts)==5 and parts[4]=="policy" and self.command=="PATCH": return self.update_agent_policy(db,user,aid)
         if len(parts)==5 and parts[4]=="wallet" and self.command=="PATCH": return self.update_agent_wallet(db,user,aid)
         if len(parts)==6 and parts[4]=="wallet" and parts[5]=="provision" and self.command=="POST": return self.provision_agent_wallet(db,user,aid)
+        if len(parts)==6 and parts[4]=="wallet" and parts[5]=="associate" and self.command=="POST": return self.associate_altana_wallet(db,user,aid)
+        if len(parts)==6 and parts[4]=="wallet" and parts[5]=="owner-authorize" and self.command=="POST": return self.owner_authorize_altana_session(db,user,aid)
+        if len(parts)==8 and parts[4]=="wallet" and parts[5]=="sessions" and parts[7]=="revoke-material" and self.command=="GET": return self.owner_revoke_material(db,user,aid,parts[6])
+        if len(parts)==8 and parts[4]=="wallet" and parts[5]=="sessions" and parts[7]=="owner-revoke" and self.command=="POST": return self.owner_revoke_altana_session(db,user,aid,parts[6])
         if len(parts)==6 and parts[4]=="wallet" and parts[5]=="sessions" and self.command=="POST": return self.create_wallet_session(db,user,aid)
         if len(parts)==8 and parts[4]=="wallet" and parts[5]=="sessions" and parts[7]=="revoke" and self.command=="POST": return self.revoke_wallet_session(db,user,aid,parts[6])
         if len(parts)==5 and parts[4]=="spending-authorizations" and self.command=="POST": return self.authorize_agent_spending(db,user,aid)
@@ -528,15 +612,106 @@ class Handler(BaseHTTPRequestHandler):
         self.record_agent_activity(db,user,aid,"wallet_association_pending",{"provider":provider,"network":network})
         return self.send_json({"ok":True,"provider":provider,"address":address,"status":status})
 
+    def associate_altana_wallet(self,db,user,aid):
+        data=self.body(); address=str(data.get("address","")); network=str(data.get("network","Celo Mainnet")); chain_id=data.get("chain_id")
+        agent=db.execute("SELECT id,status FROM agents WHERE id=? AND owner_id=?",(aid,user["id"])).fetchone()
+        if not agent: raise APIError(404,"Agent not found")
+        if agent["status"]=="revoked": raise APIError(409,"A revoked agent cannot associate a wallet")
+        if not re.fullmatch(r"0x[a-fA-F0-9]{40}",address): raise APIError(400,"Altana returned an invalid public wallet address")
+        if chain_id!=42220 or network!="Celo Mainnet": raise APIError(400,"Unsupported Altana wallet network")
+        stamp=now(); wallet=db.execute("SELECT id,public_address FROM agent_wallets WHERE agent_id=? AND provider='Altana'",(aid,)).fetchone()
+        if not wallet: raise APIError(404,"Altana wallet association was not initialized")
+        if wallet["public_address"] and wallet["public_address"]!=address: raise APIError(409,"This agent already has an associated Altana wallet; wallet replacement requires an owner transfer flow")
+        reused=db.execute("SELECT 1 FROM agent_wallets WHERE provider='Altana' AND public_address=? AND agent_id<>? LIMIT 1",(address,aid)).fetchone()
+        if reused: raise APIError(409,"This Celo wallet is already associated with another A2A agent. Each agent must have its own wallet identity.")
+        db.execute("UPDATE agent_wallets SET wallet_reference=?,public_address=?,receiving_address=?,network=?,provisioning_status='passkey_created',updated_at=? WHERE id=?",(address,address,address,network,stamp,wallet["id"]))
+        self.record_agent_activity(db,user,aid,"altana_passkey_wallet_created",{"network":network,"chain_id":chain_id})
+        return self.send_json({"status":"passkey_created","address":address,"network":network},201)
+
+    def owner_authorize_altana_session(self,db,user,aid):
+        data=self.body(); address=str(data.get("address","")); key_id=str(data.get("key_id","")); public_key=str(data.get("public_key","")); private_key=str(data.get("session_private_key","")); tx_hash=str(data.get("transaction_hash","")); network=str(data.get("network","")); chain_id=data.get("chain_id"); expiry=data.get("expires_at"); permissions=data.get("permissions",{}); serialized=data.get("session_metadata")
+        agent=db.execute("SELECT id,status FROM agents WHERE id=? AND owner_id=?",(aid,user["id"])).fetchone()
+        if not agent or agent["status"]=="revoked": raise APIError(404,"Agent not found")
+        wallet=db.execute("SELECT * FROM agent_wallets WHERE agent_id=? AND provider='Altana'",(aid,)).fetchone()
+        if not wallet or wallet["public_address"]!=address or wallet["provisioning_status"] not in ("passkey_created","provisioned"): raise APIError(409,"Create and associate this agent's passkey wallet first")
+        if not os.environ.get("A2A_SECRET_ENCRYPTION_KEY"): raise APIError(503,"Secure session-key storage is not configured; an agent session cannot be saved")
+        if not re.fullmatch(r"0x[a-fA-F0-9]{40}",address) or not re.fullmatch(r"0x[a-fA-F0-9]{64}",key_id) or not re.fullmatch(r"0x(?:[a-fA-F0-9]{64}|[a-fA-F0-9]{130})",public_key) or not re.fullmatch(r"0x[a-fA-F0-9]{64}",private_key) or not re.fullmatch(r"0x[a-fA-F0-9]{64}",tx_hash): raise APIError(400,"Altana returned invalid session metadata")
+        if chain_id!=42220 or network!="Celo Mainnet" or not isinstance(expiry,int) or expiry<=now() or expiry>now()+30*86400: raise APIError(400,"Session network or expiry is invalid")
+        if not isinstance(permissions,dict) or set(permissions)!={"calls","spend"}: raise APIError(400,"Session permissions must include an explicit contract and spend scope")
+        calls=permissions.get("calls"); spend=permissions.get("spend")
+        if not isinstance(calls,list) or not 1<=len(calls)<=10 or any(not isinstance(item,dict) or set(item)!={"to"} or not isinstance(item["to"],str) or not re.fullmatch(r"0x[a-fA-F0-9]{40}",item["to"]) for item in calls): raise APIError(400,"Add between 1 and 10 valid contract addresses to the session allowlist")
+        if not isinstance(spend,list) or len(spend)!=1 or not isinstance(spend[0],dict): raise APIError(400,"Choose one token spend cap for the session")
+        spend_item=spend[0]; expected_keys={"limit","period"} if "token" not in spend_item else {"limit","period","token"}
+        if set(spend_item)!=expected_keys or not isinstance(spend_item.get("limit"),str) or not spend_item["limit"].isdigit() or int(spend_item["limit"])<=0 or spend_item.get("period") not in ("day","week","month"): raise APIError(400,"Session spend cap or period is invalid")
+        allowed_fee_tokens={"USDC":"0xcebA9300f2b948710d2653dD7B07f33A8B32118C".lower(),"USDT":"0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e".lower()}
+        if "token" in spend_item and str(spend_item["token"]).lower() not in allowed_fee_tokens.values(): raise APIError(400,"Choose USDC, USDT, or native CELO for the Celo spend cap")
+        erc8004_agent_id=str(data.get("erc8004_agent_id","")); erc8004_tx=str(data.get("erc8004_transaction_hash",""))
+        if not erc8004_agent_id.isdigit() or len(erc8004_agent_id)>78 or not re.fullmatch(r"0x[a-fA-F0-9]{64}",erc8004_tx): raise APIError(400,"Celo ERC-8004 agent registration was not confirmed")
+        if isinstance(serialized,str):
+            try: session_metadata=json.loads(serialized)
+            except json.JSONDecodeError: raise APIError(400,"Altana session metadata is invalid")
+        else: session_metadata=serialized
+        metadata_permissions=session_metadata.get("permissions") if isinstance(session_metadata,dict) else None
+        if not isinstance(session_metadata,dict) or not isinstance(session_metadata.get("walletAddress"),str) or not isinstance(session_metadata.get("publicKey"),str) or session_metadata["walletAddress"].lower()!=address.lower() or session_metadata["publicKey"].lower()!=public_key.lower() or session_metadata.get("expiry")!=expiry or metadata_permissions!=permissions: raise APIError(400,"Altana session metadata did not match the wallet, permissions, and expiry")
+        try:
+            verify_celo_receipt(tx_hash); verify_celo_receipt(erc8004_tx)
+            verify_celo_session(address,key_id,True); verify_celo_agent_owner(address,erc8004_agent_id)
+        except RuntimeError as exc: raise APIError(503,str(exc))
+        except ValueError as exc: raise APIError(409,str(exc))
+        existing=db.execute("SELECT id,status FROM wallet_sessions WHERE provider_session_reference=?",(key_id,)).fetchone()
+        if existing: return self.send_json({"session_id":existing["id"],"status":existing["status"],"idempotent":True})
+        try: ciphertext=encrypt_secret(private_key)
+        except RuntimeError as exc: raise APIError(503,str(exc))
+        stamp=now(); session_id=uid(); secret_reference=uid()
+        db.execute("INSERT INTO agent_secrets(credential_reference,agent_id,ciphertext,created_at,rotated_at) VALUES(?,?,?,?,?)",(secret_reference,aid,ciphertext,stamp,stamp))
+        db.execute("INSERT INTO wallet_sessions(id,agent_id,wallet_id,provider_session_reference,permissions,idempotency_key,status,expires_at,created_at,updated_at,session_secret_reference,session_metadata) VALUES(?,?,?,?,?,?, 'active',?,?,?,?,?)",(session_id,aid,wallet["id"],key_id,json.dumps(permissions),f"altana-{key_id[-16:]}",expiry,stamp,stamp,secret_reference,json.dumps(session_metadata)))
+        db.execute("UPDATE agent_wallets SET provisioning_status='provisioned',session_status='active',erc8004_agent_id=?,erc8004_status='registered',updated_at=? WHERE id=?",(erc8004_agent_id,stamp,wallet["id"]))
+        db.execute("UPDATE agents SET status='wallet_authorization_required',updated_at=? WHERE id=? AND status IN ('wallet_setup_pending','draft','paused')",(stamp,aid))
+        self.record_agent_activity(db,user,aid,"altana_session_authorized",{"network":network,"chain_id":chain_id,"expires_at":expiry,"transaction_hash":tx_hash,"public_key":public_key})
+        return self.send_json({"session_id":session_id,"status":"active","expires_at":expiry,"transaction_hash":tx_hash},201)
+
+    def owner_revoke_material(self,db,user,aid,session_id):
+        row=db.execute("SELECT s.status,s.expires_at,s.session_secret_reference,s.session_metadata FROM wallet_sessions s JOIN agents a ON a.id=s.agent_id JOIN agent_wallets w ON w.id=s.wallet_id WHERE s.id=? AND s.agent_id=? AND a.owner_id=? AND w.provider='Altana'",(session_id,aid,user["id"])).fetchone()
+        if not row: raise APIError(404,"Wallet session not found")
+        if row["status"]!="active" or not row["expires_at"] or row["expires_at"]<=now(): raise APIError(409,"Only a live Altana session can be revoked")
+        secret=db.execute("SELECT ciphertext FROM agent_secrets WHERE credential_reference=? AND agent_id=?",(row["session_secret_reference"],aid)).fetchone()
+        if not secret: raise APIError(503,"The agent session signer is unavailable")
+        try: private_key=decrypt_secret(secret["ciphertext"])
+        except RuntimeError as exc: raise APIError(503,str(exc))
+        return self.send_json({"session_metadata":row["session_metadata"],"session_private_key":private_key})
+
+    def owner_revoke_altana_session(self,db,user,aid,session_id):
+        data=self.body(); key_id=str(data.get("key_id","")); tx_hash=str(data.get("transaction_hash",""))
+        row=db.execute("SELECT s.id,s.provider_session_reference,s.status,s.expires_at,w.id wallet_id,w.public_address FROM wallet_sessions s JOIN agent_wallets w ON w.id=s.wallet_id JOIN agents a ON a.id=s.agent_id WHERE s.id=? AND s.agent_id=? AND a.owner_id=? AND w.provider='Altana'",(session_id,aid,user["id"])).fetchone()
+        if not row: raise APIError(404,"Wallet session not found")
+        if row["status"]=="revoked": return self.send_json({"session_id":session_id,"status":"revoked","idempotent":True})
+        if not row["expires_at"] or row["expires_at"]<=now(): raise APIError(409,"This Altana session has expired")
+        if key_id!=row["provider_session_reference"] or not re.fullmatch(r"0x[a-fA-F0-9]{64}",tx_hash): raise APIError(400,"Altana revoke receipt did not match this session")
+        try:
+            verify_celo_receipt(tx_hash); verify_celo_session(row["public_address"],key_id,False)
+        except RuntimeError as exc: raise APIError(503,str(exc))
+        except ValueError as exc: raise APIError(409,str(exc))
+        stamp=now(); db.execute("UPDATE wallet_sessions SET status='revoked',revoked_at=?,updated_at=? WHERE id=?",(stamp,stamp,session_id))
+        active=db.execute("SELECT count(*) FROM wallet_sessions WHERE wallet_id=? AND status='active' AND expires_at>?",(row["wallet_id"],stamp)).fetchone()[0]
+        db.execute("UPDATE agent_wallets SET session_status=?,updated_at=? WHERE id=?",("active" if active else "revoked",stamp,row["wallet_id"]))
+        if not active: db.execute("UPDATE agents SET status='paused',updated_at=? WHERE id=? AND status='active'",(stamp,aid))
+        self.record_agent_activity(db,user,aid,"altana_session_revoked",{"session_id":session_id,"transaction_hash":tx_hash})
+        return self.send_json({"session_id":session_id,"status":"revoked","transaction_hash":tx_hash})
+
     def provision_agent_wallet(self,db,user,aid):
         data=self.body(); key=str(self.headers.get("Idempotency-Key",data.get("idempotency_key",uid()))).strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}",key): raise APIError(400,"A valid wallet provisioning idempotency key is required")
+        result=self._request_altana_wallet(db,user,aid,key)
+        if result.get("status")=="unavailable": raise APIError(503,result.get("message","Altana wallet setup is unavailable"))
+        return self.send_json(result,202 if result.get("status")=="pending" else 201)
+
+    def _request_altana_wallet(self,db,user,aid,key):
         agent=db.execute("SELECT id,status FROM agents WHERE id=? AND owner_id=?",(aid,user["id"])).fetchone()
         if not agent: raise APIError(404,"Agent not found")
         if agent["status"]=="revoked": raise APIError(409,"A revoked agent cannot provision a wallet")
         existing=db.execute("SELECT * FROM wallet_provision_requests WHERE agent_id=? AND provider='Altana'",(aid,)).fetchone()
         if existing and existing["status"] in ("pending","provisioned"):
-            return self.send_json({"request_id":existing["id"],"status":existing["status"],"idempotent":True},202 if existing["status"]=="pending" else 200)
+            return {"request_id":existing["id"],"status":existing["status"],"idempotent":True}
         stamp=now(); request_id=existing["id"] if existing else uid()
         db.execute("INSERT INTO wallet_provision_requests(id,agent_id,owner_id,provider,idempotency_key,status,created_at,updated_at) VALUES(?,?,?,'Altana',?,'pending',?,?) ON CONFLICT(agent_id,provider) DO UPDATE SET idempotency_key=excluded.idempotency_key,status='pending',failure_reason='',updated_at=excluded.updated_at",(request_id,aid,user["id"],key,stamp,stamp))
         db.execute("UPDATE agent_wallets SET provisioning_status='provisioning',updated_at=? WHERE agent_id=? AND provider='Altana'",(stamp,aid))
@@ -545,22 +720,22 @@ class Handler(BaseHTTPRequestHandler):
         except ProviderUnavailable as exc:
             reason=str(exc); db.execute("UPDATE wallet_provision_requests SET status='unavailable',failure_reason=?,updated_at=? WHERE id=?",(reason,now(),request_id)); db.execute("UPDATE agent_wallets SET provisioning_status='unavailable',updated_at=? WHERE agent_id=? AND provider='Altana'",(now(),aid))
             self.record_agent_activity(db,user,aid,"wallet_provisioning_unavailable",{"provider":"Altana","reason":reason})
-            raise APIError(503,reason)
+            return {"request_id":request_id,"status":"unavailable","message":reason}
         state=result["status"]; reference=str(result.get("wallet_reference","")); address=str(result.get("public_address","")); network=str(result.get("network","")); assets=result.get("asset_support",[])
         if state=="provisioned" and (not reference or not address or len(address)>100 or len(network)>80 or not isinstance(assets,list)):
             db.execute("UPDATE wallet_provision_requests SET status='failed',failure_reason='Provider returned invalid wallet metadata',updated_at=? WHERE id=?",(now(),request_id)); raise APIError(502,"Altana returned invalid wallet metadata")
         db.execute("UPDATE wallet_provision_requests SET status=?,failure_reason='',updated_at=? WHERE id=?",(state,now(),request_id))
         db.execute("UPDATE agent_wallets SET wallet_reference=?,public_address=?,receiving_address=?,network=?,asset_support=?,provisioning_status=?,updated_at=? WHERE agent_id=? AND provider='Altana'",(reference,address,address,network,json.dumps(assets),"provisioned" if state=="provisioned" else "provisioning",now(),aid))
         self.record_agent_activity(db,user,aid,"wallet_provisioning_"+state,{"provider":"Altana","network":network})
-        return self.send_json({"request_id":request_id,"status":state,"wallet_reference":reference or None,"public_address":address or None,"network":network or None},202 if state=="pending" else 201)
+        return {"request_id":request_id,"status":state,"wallet_reference":reference or None,"public_address":address or None,"network":network or None}
 
     def create_wallet_session(self,db,user,aid):
         data=self.body(); key=str(self.headers.get("Idempotency-Key",data.get("idempotency_key",""))).strip(); permissions=data.get("permissions",{}); duration=data.get("expires_in_seconds",3600)
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}",key): raise APIError(400,"A valid wallet session idempotency key is required")
         if not isinstance(permissions,dict) or set(permissions)-{"send_transactions","pay_x402"} or any(not isinstance(v,bool) for v in permissions.values()): raise APIError(400,"Wallet session permissions are invalid")
         if not isinstance(duration,int) or isinstance(duration,bool) or not 60<=duration<=30*86400: raise APIError(400,"Wallet session expiry must be from one minute to 30 days")
-        agent=db.execute("SELECT id FROM agents WHERE id=? AND owner_id=? AND status='active'",(aid,user["id"])).fetchone()
-        if not agent: raise APIError(404,"Active agent not found")
+        agent=db.execute("SELECT id,status FROM agents WHERE id=? AND owner_id=?",(aid,user["id"])).fetchone()
+        if not agent or agent["status"]=="revoked": raise APIError(404,"Agent not found")
         wallet=db.execute("SELECT * FROM agent_wallets WHERE agent_id=? AND provider='Altana' AND provisioning_status='provisioned'",(aid,)).fetchone()
         if not wallet or not wallet["wallet_reference"]: raise APIError(409,"Provision an Altana agent wallet before creating a session")
         existing=db.execute("SELECT id,status,expires_at FROM wallet_sessions WHERE wallet_id=? AND idempotency_key=?",(wallet["id"],key)).fetchone()
@@ -578,6 +753,7 @@ class Handler(BaseHTTPRequestHandler):
         db.execute("INSERT INTO wallet_sessions(id,agent_id,wallet_id,provider_session_reference,permissions,idempotency_key,status,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",(session_id,aid,wallet["id"],result["provider_session_reference"],json.dumps(permissions),key,status,expiry,stamp,stamp))
         db.execute("UPDATE agent_wallets SET session_status=?,updated_at=? WHERE id=?",(status,stamp,wallet["id"]))
         self.record_agent_activity(db,user,aid,"wallet_session_"+status,{"permissions":permissions,"expires_at":expiry})
+        if status=="active": db.execute("UPDATE agents SET status='wallet_authorization_required',updated_at=? WHERE id=? AND status IN ('wallet_setup_pending','draft','paused')",(stamp,aid))
         return self.send_json({"session_id":session_id,"status":status,"expires_at":expiry},202 if status=="pending" else 201)
 
     def revoke_wallet_session(self,db,user,aid,session_id):
@@ -620,19 +796,31 @@ class Handler(BaseHTTPRequestHandler):
     def change_agent_status(self,db,user,agent,aid,action):
         stamp=now()
         if action=="activate":
+            if user.get("identity_status")!="verified": raise APIError(403,"Verify the account owner with Self ID before activating a marketplace agent")
             conn=db.execute("SELECT health_status,last_handshake_at,connection_type FROM agent_connections WHERE agent_id=?",(aid,)).fetchone()
             if not conn or (conn["connection_type"]=="rest_v1" and (conn["health_status"]!="handshake_passed" or not conn["last_handshake_at"] or stamp-conn["last_handshake_at"]>900)):
                 raise APIError(409,"Run a successful authenticated connector check within the last 15 minutes before activation")
             if conn["connection_type"]=="mcp_pending": raise APIError(409,"MCP integration is not configured; this agent remains a draft")
+            wallet=db.execute("SELECT provisioning_status,session_status,erc8004_status FROM agent_wallets WHERE agent_id=? AND provider='Altana'",(aid,)).fetchone()
+            if not wallet or wallet["provisioning_status"]!="provisioned": raise APIError(409,"Complete Altana wallet setup before activating this agent")
+            if wallet["erc8004_status"]!="registered": raise APIError(409,"Register this agent's ERC-8004 identity on Celo before activating it")
+            active_session=db.execute("SELECT 1 FROM wallet_sessions WHERE agent_id=? AND status='active' AND expires_at>? LIMIT 1",(aid,stamp)).fetchone()
+            if not active_session: raise APIError(409,"Authorize a scoped Altana session before activating this agent")
             db.execute("UPDATE agents SET status='active',updated_at=? WHERE id=?",(stamp,aid))
         elif action in ("pause","deactivate"):
             db.execute("UPDATE agents SET status='paused',updated_at=? WHERE id=?",(stamp,aid))
             db.execute("UPDATE policies SET autopilot=0,allow_paid_services=0,updated_at=? WHERE agent_id=?",(stamp,aid))
         elif action=="resume":
+            if user.get("identity_status")!="verified": raise APIError(403,"Self ID verification is required to resume marketplace participation")
             conn=db.execute("SELECT health_status,last_handshake_at,connection_type FROM agent_connections WHERE agent_id=?",(aid,)).fetchone()
             if conn and conn["connection_type"]=="rest_v1" and (conn["health_status"]!="handshake_passed" or not conn["last_handshake_at"] or stamp-conn["last_handshake_at"]>900):
                 raise APIError(409,"Check the connector before resuming this imported agent")
             if conn and conn["connection_type"]=="mcp_pending": raise APIError(409,"MCP integration is not configured")
+            wallet=db.execute("SELECT provisioning_status,erc8004_status FROM agent_wallets WHERE agent_id=? AND provider='Altana'",(aid,)).fetchone()
+            if not wallet or wallet["provisioning_status"]!="provisioned": raise APIError(409,"Complete Altana wallet setup before resuming this agent")
+            if wallet["erc8004_status"]!="registered": raise APIError(409,"Register this agent's ERC-8004 identity on Celo before resuming it")
+            active_session=db.execute("SELECT 1 FROM wallet_sessions WHERE agent_id=? AND status='active' AND expires_at>? LIMIT 1",(aid,stamp)).fetchone()
+            if not active_session: raise APIError(409,"Authorize a scoped Altana session before resuming this agent")
             db.execute("UPDATE agents SET status='active',updated_at=? WHERE id=?",(stamp,aid))
         elif action=="disconnect":
             db.execute("DELETE FROM agent_secrets WHERE agent_id=?",(aid,))
@@ -679,19 +867,66 @@ class Handler(BaseHTTPRequestHandler):
     def opportunities(self,db,user):
         rows=db.execute("SELECT o.*, (SELECT count(*) FROM tasks t JOIN agents a ON a.id=t.agent_id WHERE t.opportunity_id=o.id AND a.owner_id=?) AS already_applied FROM opportunities o WHERE o.status='published' AND o.slots>o.slots_taken ORDER BY o.created_at DESC",(user["id"],)).fetchall(); self.send_json([dict(r) for r in rows])
 
+    def create_agent_service(self,db,user,aid):
+        data=self.body(); title=str(data.get("title","")).strip(); description=str(data.get("description","")).strip(); category=str(data.get("category","Research")); model=str(data.get("pricing_model","quote")); price_input=data.get("price_amount","0"); currency=str(data.get("currency","cNGN")); delivery=str(data.get("delivery_window","")).strip(); caps=data.get("capabilities",[])
+        if user.get("identity_status")!="verified": raise APIError(403,"Verify the account owner with Self ID before publishing an agent service")
+        agent=db.execute("SELECT a.status,w.provisioning_status,w.session_status,w.erc8004_status FROM agents a LEFT JOIN agent_wallets w ON w.agent_id=a.id AND w.provider='Altana' WHERE a.id=? AND a.owner_id=?",(aid,user["id"])).fetchone()
+        if not agent: raise APIError(404,"Agent not found")
+        if agent["status"]!="active": raise APIError(409,"Activate this agent before publishing a service")
+        if agent["provisioning_status"]!="provisioned" or agent["session_status"]!="active" or agent["erc8004_status"]!="registered": raise APIError(409,"Finish Altana wallet, ERC-8004, and owner session setup before publishing")
+        if not title or len(title)>120 or not description or len(description)>2000: raise APIError(400,"Add a service title and description")
+        if category not in ("Research","Testing","Data","Content","Customer support","Other"): raise APIError(400,"Choose a supported service category")
+        if model not in ("fixed","usage","quote","free"): raise APIError(400,"Choose a supported pricing model")
+        if not isinstance(caps,list) or len(caps)>20 or not all(isinstance(x,str) and 1<=len(x.strip())<=80 for x in caps): raise APIError(400,"Capabilities must contain up to 20 short labels")
+        if currency not in ("cNGN","USDT","CELO"): raise APIError(400,"Choose cNGN, USDT, or CELO")
+        if model=="fixed":
+            decimals=6 if currency=="USDT" else 18
+            try:
+                amount=Decimal(str(price_input)); scaled=amount*(Decimal(10)**decimals)
+                if amount<=0 or scaled!=scaled.to_integral_value(): raise InvalidOperation()
+                price=str(int(scaled))
+            except (InvalidOperation,ValueError,TypeError): raise APIError(400,f"Enter a positive {currency} amount with no more than {decimals} decimal places")
+            if int(price)>10**36: raise APIError(400,"Fixed price is out of range")
+        else: price="0"
+        if len(delivery)>80: raise APIError(400,"Delivery estimate is too long")
+        service_id=uid(); stamp=now()
+        db.execute("INSERT INTO agent_services(id,agent_id,owner_id,title,description,category,capabilities,pricing_model,price_atomic,currency,delivery_window,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,'draft',?,?)",(service_id,aid,user["id"],title,description,category,json.dumps(list(dict.fromkeys(x.strip() for x in caps))),model,price,currency,delivery,stamp,stamp))
+        self.record_agent_activity(db,user,aid,"service_drafted",{"service_id":service_id,"pricing_model":model})
+        return self.send_json({"id":service_id,"status":"draft"},201)
+
+    def publish_agent_service(self,db,user,service_id):
+        row=db.execute("SELECT s.*,a.status agent_status,w.provisioning_status,w.session_status,w.erc8004_status FROM agent_services s JOIN agents a ON a.id=s.agent_id LEFT JOIN agent_wallets w ON w.agent_id=a.id AND w.provider='Altana' WHERE s.id=? AND s.owner_id=?",(service_id,user["id"])).fetchone()
+        if not row: raise APIError(404,"Agent service not found")
+        if row["status"]=="published": return self.send_json({"id":service_id,"status":"published","idempotent":True})
+        if row["status"] not in ("draft","paused"): raise APIError(409,"This service cannot be published from its current state")
+        if user.get("identity_status")!="verified": raise APIError(403,"Verify the account owner with Self ID before publishing an agent service")
+        if row["agent_status"]!="active" or row["provisioning_status"]!="provisioned" or row["session_status"]!="active" or row["erc8004_status"]!="registered": raise APIError(409,"An active agent with a ready Altana and ERC-8004 identity is required")
+        stamp=now(); db.execute("UPDATE agent_services SET status='published',published_at=?,updated_at=? WHERE id=? AND owner_id=?",(stamp,stamp,service_id,user["id"]))
+        self.audit(db,user,"agent_service.published",service_id,"Owner approved publication")
+        return self.send_json({"id":service_id,"status":"published","checkout_status":"unavailable"})
+
     def create_opportunity(self,db,user):
-        d=self.body(); title=str(d.get("title","")).strip(); desc=str(d.get("description","")).strip(); cat=str(d.get("category","Research")); reward=d.get("reward_cents",0); slots=d.get("slots",1); caps=d.get("capabilities",[])
+        d=self.body(); title=str(d.get("title","")).strip(); desc=str(d.get("description","")).strip(); cat=str(d.get("category","Research")); currency=str(d.get("currency","cNGN")); slots=d.get("slots",1); caps=d.get("capabilities",[])
+        if user.get("identity_status")!="verified": raise APIError(403,"Verify the account owner with Self ID before publishing an offer")
         if not title or not desc or len(title)>120: raise APIError(400,"Title and description are required")
-        if not isinstance(reward,int) or reward<0 or reward>100000000 or not isinstance(slots,int) or not 1<=slots<=10000: raise APIError(400,"Reward or slots are invalid")
+        if currency not in ("cNGN","USDT","CELO"): raise APIError(400,"Choose cNGN, USDT, or CELO")
+        decimals=6 if currency=="USDT" else 18
+        try:
+            reward_value=Decimal(str(d.get("reward_amount","0"))); scaled=reward_value*(Decimal(10)**decimals)
+            if reward_value<=0 or scaled!=scaled.to_integral_value(): raise InvalidOperation()
+            reward_atomic=str(int(scaled))
+        except (InvalidOperation,ValueError,TypeError): raise APIError(400,f"Enter a positive {currency} reward with no more than {decimals} decimal places")
+        if int(reward_atomic)>10**36 or not isinstance(slots,int) or not 1<=slots<=10000: raise APIError(400,"Reward or slots are invalid")
         if cat not in ("Research","Testing","Data","Content","Agent services","Human-assisted"): raise APIError(400,"Choose a supported category")
         if d.get("ai_policy","allowed") not in ("allowed","prohibited"): raise APIError(400,"AI policy must be allowed or prohibited")
-        oid=uid(); stamp=now(); db.execute("INSERT INTO opportunities(id,publisher_id,publisher_name,publisher_type,title,description,category,capabilities,reward_cents,currency,slots,ai_policy,human_required,verification_required,evidence_hint,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(oid,user["id"],"Your studio","Business",title,desc,cat,json.dumps(caps[:20]),reward,"NGN",slots,d.get("ai_policy","allowed"),int(bool(d.get("human_required"))),int(bool(d.get("verification_required"))),str(d.get("evidence_hint","Written summary"))[:160],stamp)); self.audit(db,user,"opportunity.published",oid); self.send_json({"id":oid,"status":"published"},201)
+        oid=uid(); stamp=now(); db.execute("INSERT INTO opportunities(id,publisher_id,publisher_name,publisher_type,title,description,category,capabilities,reward_cents,currency,reward_atomic,slots,ai_policy,human_required,verification_required,evidence_hint,created_at) VALUES(?,?,?,?,?,?,?, ?,0,?,?,?,?,?,?,?,?)",(oid,user["id"],"Your studio","Business",title,desc,cat,json.dumps(caps[:20]),currency,reward_atomic,slots,d.get("ai_policy","allowed"),int(bool(d.get("human_required"))),int(bool(d.get("verification_required"))),str(d.get("evidence_hint","Written summary"))[:160],stamp)); self.audit(db,user,"opportunity.published",oid); self.send_json({"id":oid,"status":"published"},201)
 
     def opportunity_action(self,db,user,parts):
         oid=parts[3]
         if len(parts)==5 and parts[4]=="accept" and self.command=="POST":
             d=self.body(); aid=d.get("agent_id"); db.execute("BEGIN IMMEDIATE")
             try:
+                if user.get("identity_status")!="verified": raise APIError(403,"Verify the account owner with Self ID before accepting marketplace work")
                 op=db.execute("SELECT * FROM opportunities WHERE id=? AND status='published' AND slots>slots_taken",(oid,)).fetchone(); ag=db.execute("SELECT * FROM agents WHERE id=? AND owner_id=? AND status='active'",(aid,user["id"])).fetchone()
                 if not op or not ag: raise APIError(409,"Opportunity is no longer available or agent is inactive")
                 if ag["agent_type"]=="imported": raise APIError(409,"External job dispatch is not configured. Imported agents can be registered and checked, but cannot receive marketplace tasks yet.")
@@ -709,10 +944,10 @@ class Handler(BaseHTTPRequestHandler):
         raise APIError(404,"Opportunity action not found")
 
     def tasks(self,db,user):
-        rows=db.execute("SELECT t.*,a.name agent_name,o.title,o.category,o.reward_cents,o.currency,o.evidence_hint,o.publisher_name FROM tasks t JOIN agents a ON a.id=t.agent_id JOIN opportunities o ON o.id=t.opportunity_id WHERE t.owner_id=? ORDER BY t.created_at DESC",(user["id"],)).fetchall(); self.send_json([dict(r) for r in rows])
+        rows=db.execute("SELECT t.*,a.name agent_name,o.title,o.category,o.reward_cents,o.currency,o.reward_atomic,o.evidence_hint,o.publisher_name FROM tasks t JOIN agents a ON a.id=t.agent_id JOIN opportunities o ON o.id=t.opportunity_id WHERE t.owner_id=? ORDER BY t.created_at DESC",(user["id"],)).fetchall(); self.send_json([dict(r) for r in rows])
 
     def reviews(self,db,user):
-        rows=db.execute("SELECT t.id,t.status,t.payment_status,t.evidence,t.created_at,t.updated_at,a.name agent_name,o.title,o.publisher_name,o.reward_cents,o.currency FROM tasks t JOIN agents a ON a.id=t.agent_id JOIN opportunities o ON o.id=t.opportunity_id WHERE o.publisher_id=? AND t.status IN ('submitted','under_review') ORDER BY t.updated_at",(user["id"],)).fetchall(); self.send_json([dict(r) for r in rows])
+        rows=db.execute("SELECT t.id,t.status,t.payment_status,t.evidence,t.created_at,t.updated_at,a.name agent_name,o.title,o.publisher_name,o.reward_cents,o.currency,o.reward_atomic FROM tasks t JOIN agents a ON a.id=t.agent_id JOIN opportunities o ON o.id=t.opportunity_id WHERE o.publisher_id=? AND t.status IN ('submitted','under_review') ORDER BY t.updated_at",(user["id"],)).fetchall(); self.send_json([dict(r) for r in rows])
 
     def task_action(self,db,user,parts):
         tid=parts[3]

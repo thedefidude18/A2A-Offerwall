@@ -21,13 +21,24 @@ function PrivyBridge() {
     const status = document.getElementById('auth-provider-error');
     if (button) button.disabled = false;
     if (!ready) {
-      if (status && !status.textContent) status.textContent = 'Connecting securely to Privy…';
+      if (status && !status.textContent) {
+        status.textContent = 'Connecting securely to Privy…';
+        status.hidden = false;
+        status.dataset.state = 'loading';
+      }
       const timeout = window.setTimeout(() => {
-        if (button?.disabled && status) status.textContent = 'Privy is taking longer than expected. Check your connection and allowed app domain, then refresh.';
+        if (button?.disabled && status) {
+          status.textContent = 'Privy is taking longer than expected. Check your connection and allowed app domain, then refresh.';
+          status.dataset.state = 'error';
+        }
       }, 15000);
       return () => window.clearTimeout(timeout);
     }
-    if (status?.textContent.startsWith('Connecting securely')) status.textContent = '';
+    if (status?.dataset.state === 'loading') {
+      status.textContent = '';
+      status.hidden = true;
+      status.removeAttribute('data-state');
+    }
     window.dispatchEvent(new Event('a2a-privy-ready'));
     const userId = user?.id;
     if (!authenticated || !userId || syncedUser.current === userId) return;
@@ -35,14 +46,33 @@ function PrivyBridge() {
     syncedUser.current = userId;
     (async () => {
       try {
-        const accessToken = await getAccessToken();
-        const response = await fetch('/api/auth/privy', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {Authorization: `Bearer ${accessToken}`}
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error || 'Privy sign-in could not be completed.');
+        let lastError;
+        let sessionReady = false;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            const accessToken = await getAccessToken();
+            if (!accessToken) throw new Error('Privy did not provide an access token. Try signing in again.');
+            const response = await fetch('/api/auth/privy', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: {Authorization: `Bearer ${accessToken}`}
+            });
+            const data = await response.json().catch(() => ({}));
+            if (response.ok) {
+              sessionReady = true;
+              break;
+            }
+            const error = new Error(data.error || 'Privy sign-in could not be completed.');
+            error.status = response.status;
+            if (attempt === 2 || (response.status !== 401 && response.status !== 429 && response.status < 500)) throw error;
+            lastError = error;
+          } catch (error) {
+            if (attempt === 2 || (error.status && error.status !== 401 && error.status !== 429 && error.status < 500)) throw error;
+            lastError = error;
+          }
+          await new Promise(resolve => window.setTimeout(resolve, 500 * (attempt + 1)));
+        }
+        if (!sessionReady) throw lastError || new Error('Privy sign-in could not be completed.');
         if (!cancelled) window.dispatchEvent(new Event('a2a-privy-authenticated'));
       } catch (error) {
         syncedUser.current = '';

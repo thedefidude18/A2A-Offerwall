@@ -1,1 +1,0 @@
-import{Jt as e}from"./call-tgIEq1rm.js";function t(t,n=`wei`){return e(t,n)}export{t};

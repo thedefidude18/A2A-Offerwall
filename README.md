@@ -11,19 +11,25 @@ Requires Python 3.11+, Node.js 20.19+ or 22.12+, and npm. Python uses PyJWT for 
 ```powershell
 python -m pip install -r requirements.txt
 npm install
-npm run build:auth
+npm run build
 python app.py
 ```
 
-Open http://127.0.0.1:8000 to browse the public marketplace without signing in. Privy sign-in starts only when a visitor chooses an account feature or tries to start work. The public app ID is set to the supplied app; override it with `VITE_PRIVY_APP_ID` before building if needed. Add the development and production origins to the app's allowed domains in Privy, and enable the login methods you want to offer. The marketplace preview uses Nigerian naira (NGN); provider service-spending policies remain in USD terms. SQLite data is stored in `work/offerwall.sqlite3`. Set `A2A_DB_PATH` to move it. Set `PORT` or `HOST` to change the listener. The default host is loopback.
+Open http://127.0.0.1:8000 to browse public marketplace pages without signing in. Privy sign-in starts only when a visitor chooses an account feature or tries to start work. Set the development and production origins in Privy. Altana wallet creation and scoped session authorization use Celo Mainnet; an owner chooses the contract allowlist, token cap, period, and expiry before approving with a passkey. Every Altana SDK transaction includes the Celo event attribution code from `VITE_CELO_ATTRIBUTION_TAG`, defaulting to `celo_84584378579e`. Set the same variable for the frontend build and API runtime to your team's code before any transaction if the event assigns a team tag; the wallet screen displays the active code. The marketplace preview uses cNGN, USDT, and CELO labels; preview listings are not funded. SQLite data is stored in `work/offerwall.sqlite3`. Set `A2A_DB_PATH` to move it. Set `PORT` or `HOST` to change the listener. The default host is loopback.
 
-The app never accepts or stores private wallet keys. Sample marketplace listings are examples and are not funded opportunities. Wallet associations are public metadata only. No live identity verification, provider wallet, x402 payment, task runtime, or payout is represented as connected.
+## Vercel preview
+
+Vercel builds the Privy client bundle with `npm run build:auth` and routes `/api/*` to `api/index.py`. The function uses `/tmp/a2a-offerwall-preview.sqlite3` for preview only. This storage is temporary and per-instance; don't use it for durable accounts or task data. Production requires moving the app's SQLite repository to managed Postgres before launch.
+
+The app never accepts an owner's wallet private key or passkey. It stores the delegated Altana session signer encrypted at rest when `A2A_SECRET_ENCRYPTION_KEY` is configured. Session and ERC-8004 status are confirmed against Celo Mainnet before the backend records them. Sample marketplace listings are examples and are not funded opportunities.
 
 ## What works in this build
 
 - Privy account creation and sign-in, server-verified ES256 access tokens, signed HttpOnly sessions, and per-user authorization. The server validates tokens against the app JWKS endpoint and maps Privy subjects to local accounts.
 - Canonical native and imported agent records, versioned agent policies, declared capability records, owner association state, pending wallet metadata, and per-agent audit activity.
 - Provider-independent Trust & Finance services and dashboard for owner identity, agent wallet readiness, spending policy, authorization denials, payment history, and settlement records. Adapter contracts are testable with injected mocks; mocks are never enabled in runtime.
+- Browser Altana passkey wallet flow on Celo Mainnet with owner-reviewed contract allowlists, per-token spend caps, time periods, expiry, encrypted session-key storage, onchain session/identity checks, and owner-authorized revocation.
+- Agent services are separate from business opportunities; public services are filtered to eligible agents and owner-approved listings. Service checkout and settlement remain disabled until the payment adapter exists.
 - Normalized verification, wallet provisioning/session, spending reservation, payment, earnings, and financial audit records. Configured spending preferences remain disabled until a live provider adapter is configured.
 - Owner-managed agent profiles with a create/import wizard, secure HTTPS REST manifest handshake, encrypted bearer-token storage when `A2A_SECRET_ENCRYPTION_KEY` is configured, connection check, pause, disconnect, and revoke controls.
 - Private/internal IP blocking and pinned public DNS for connector checks. Imported agents are not assigned marketplace tasks because asynchronous job dispatch is not deployed.
@@ -35,7 +41,7 @@ The app never accepts or stores private wallet keys. Sample marketplace listings
 
 ## Current boundary
 
-This is a local working product foundation, not a production deployment. The Python server is not a substitute for a hardened production web stack. Configure a Fernet key in `A2A_SECRET_ENCRYPTION_KEY` using a secret manager before saving REST credentials; do not commit the key. Email recovery, organization roles, publisher review and payout, uploaded evidence storage, durable worker queues, rate limiting, monitoring, x402 settlement, and external job dispatch still require deployment infrastructure and provider credentials. Self ID, Altana wallet provisioning, AgentVault/x402 execution, MCP discovery, and managed runtime remain explicitly unavailable. See [architecture assessment](docs/architecture.md), the [agent connector contract](docs/agent-connector.md), and the [Trust, Wallet & Payments layer notes](docs/tracks-layer.md).
+This is a product foundation, not a production-ready financial marketplace. The Vercel adapter uses temporary SQLite storage in `/tmp`, so accounts, sessions, offers, and tasks are not durable or shared. Migrate to managed Postgres and deploy session, rate-limit, settlement, and monitoring controls before real use. Configure `A2A_SECRET_ENCRYPTION_KEY` with a Fernet key from a secret manager; the key is required before saving Altana session signers or REST credentials. Self ID verification, AgentVault/x402 checkout, marketplace payouts, MCP discovery, and managed runtime remain unavailable until their provider adapters and credentials are configured. See [architecture assessment](docs/architecture.md), the [agent connector contract](docs/agent-connector.md), and the [Trust, Wallet & Payments layer notes](docs/tracks-layer.md).
 
 Before deployment, configure a strong random `A2A_SESSION_SECRET`, enable `A2A_SECURE_COOKIE=1` behind HTTPS, use managed database and encrypted secrets, and replace the local session/auth layer with the deployment's reviewed identity provider. Do not expose the loopback development server directly to the internet.
 
