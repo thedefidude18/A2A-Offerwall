@@ -1,6 +1,7 @@
 """A2A Offerwall local modular-monolith prototype (Python stdlib + SQLite)."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -152,8 +153,28 @@ class Handler(BaseHTTPRequestHandler):
         if "." not in raw: return None
         token, mac = raw.rsplit(".", 1)
         if not hmac.compare_digest(sign(token), mac): return None
+        if token.startswith("privy."):
+            try:
+                encoded = token.split(".", 1)[1]
+                payload = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+                subject = str(payload.get("sub", ""))
+                expires_at = int(payload.get("exp", 0))
+            except (ValueError, TypeError, json.JSONDecodeError):
+                return None
+            if not subject or len(subject) > 255 or expires_at <= now(): return None
+            return rowdict(self.ensure_privy_user(db, subject))
         row = db.execute("SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?", (hashlib.sha256(token.encode()).hexdigest(), now())).fetchone()
         return rowdict(row)
+
+    def ensure_privy_user(self, db, subject):
+        row = db.execute("SELECT * FROM users WHERE privy_user_id=?", (subject,)).fetchone()
+        if row: return row
+        subject_hash = hashlib.sha256(subject.encode()).hexdigest()
+        user_id = "privy_" + subject_hash[:32]
+        salt = secrets.token_bytes(16).hex()
+        placeholder_email = "privy+" + subject_hash + "@users.invalid"
+        db.execute("INSERT OR IGNORE INTO users(id,email,salt,password_hash,created_at,privy_user_id) VALUES(?,?,?,?,?,?)", (user_id, placeholder_email, salt, password_digest(secrets.token_urlsafe(40), salt), now(), subject))
+        return db.execute("SELECT * FROM users WHERE privy_user_id=?", (subject,)).fetchone()
 
     def require_user(self, db):
         user = self.current_user(db)
@@ -229,15 +250,15 @@ class Handler(BaseHTTPRequestHandler):
         subject = str(claims.get("sub", ""))
         if not subject or len(subject) > 255:
             raise APIError(401, "Privy token has no valid user identity")
-        row = db.execute("SELECT * FROM users WHERE privy_user_id=?", (subject,)).fetchone()
-        if not row:
-            user_id = uid(); salt = secrets.token_bytes(16).hex()
-            placeholder_email = "privy+" + hashlib.sha256(subject.encode()).hexdigest() + "@users.invalid"
-            db.execute("INSERT INTO users(id,email,salt,password_hash,created_at,privy_user_id) VALUES(?,?,?,?,?,?)", (user_id, placeholder_email, salt, password_digest(secrets.token_urlsafe(40), salt), now(), subject))
-            self.audit(db, {"id": user_id}, "account.created", user_id, "Privy")
-            row = db.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
-        self.new_session(db, row["id"])
+        row = self.ensure_privy_user(db, subject)
+        self.new_privy_session(subject)
         self.send_json({"ok": True, "auth_provider": "privy"}, 200, {"Set-Cookie": self.cookie_header(self.session_value)})
+
+    def new_privy_session(self, subject):
+        expires_at = now() + 60 * 60 * 24 * 14
+        payload = base64.urlsafe_b64encode(json.dumps({"sub": subject, "exp": expires_at}, separators=(",", ":")).encode()).decode().rstrip("=")
+        token = "privy." + payload
+        self.session_value = token + "." + sign(token)
 
     def new_session(self,db,user_id):
         token=secrets.token_urlsafe(32); db.execute("INSERT INTO sessions VALUES(?,?,?)",(hashlib.sha256(token.encode()).hexdigest(),user_id,now()+60*60*24*14)); self.session_value=token+"."+sign(token)
@@ -395,8 +416,8 @@ class Handler(BaseHTTPRequestHandler):
         caps=list(dict.fromkeys(x.strip() for x in caps)); languages=list(dict.fromkeys(x.strip() for x in languages if x.strip()))
         instructions=str(data.get("instructions","")); objectives=str(data.get("objectives","")); behavior=str(data.get("behavior_guidelines","")); escalation=str(data.get("human_escalation","")); preferences=str(data.get("task_preferences","")); tools_knowledge=str(data.get("tools_knowledge",""))
         if len(instructions)>8000 or len(objectives)>2000 or len(behavior)>2000 or len(escalation)>1000 or len(preferences)>1500 or len(tools_knowledge)>1500: raise APIError(400,"Agent instructions exceed the allowed length")
-        avatar=str(data.get("avatar","✳"));
-        if avatar not in ("✳","◈","⌕","▣","✦","◉","♛"): avatar="✳"
+        avatar=str(data.get("avatar","âœ³"));
+        if avatar not in ("âœ³","â—ˆ","âŒ•","â–£","âœ¦","â—‰","â™›"): avatar="âœ³"
         endpoint=str(data.get("endpoint_reference","")).strip(); credential=str(data.get("credential","")); manifest=None; ciphertext=None; health="owner_managed"; runtime_status="owner_managed"; external_id=""; conn_type="native_profile"; auth_method="none"
         if runtime=="External REST":
             conn_type="rest_v1"; auth_method="bearer"
@@ -470,11 +491,11 @@ class Handler(BaseHTTPRequestHandler):
         raise APIError(404,"Agent action not found")
 
     def update_agent(self,db,user,agent):
-        data=self.body(); name=str(data.get("name",agent["name"])).strip(); desc=str(data.get("description",agent["description"])).strip(); caps=data.get("capabilities",json.loads(agent["capabilities"] or "[]")); languages=data.get("supported_languages",json.loads(agent["supported_languages"] or "[]")); avatar=str(data.get("avatar",agent["avatar"] or "✳")); instructions=str(data.get("instructions",agent["instructions"] or "")); objectives=str(data.get("objectives",agent["objectives"] or "")); behavior=str(data.get("behavior_guidelines",agent["behavior_guidelines"] or "")); escalation=str(data.get("human_escalation",agent["human_escalation"] or "")); preferences=str(data.get("task_preferences",agent["task_preferences"] or "")); tools_knowledge=str(data.get("tools_knowledge",agent["tools_knowledge"] or ""))
+        data=self.body(); name=str(data.get("name",agent["name"])).strip(); desc=str(data.get("description",agent["description"])).strip(); caps=data.get("capabilities",json.loads(agent["capabilities"] or "[]")); languages=data.get("supported_languages",json.loads(agent["supported_languages"] or "[]")); avatar=str(data.get("avatar",agent["avatar"] or "âœ³")); instructions=str(data.get("instructions",agent["instructions"] or "")); objectives=str(data.get("objectives",agent["objectives"] or "")); behavior=str(data.get("behavior_guidelines",agent["behavior_guidelines"] or "")); escalation=str(data.get("human_escalation",agent["human_escalation"] or "")); preferences=str(data.get("task_preferences",agent["task_preferences"] or "")); tools_knowledge=str(data.get("tools_knowledge",agent["tools_knowledge"] or ""))
         if not name or len(name)>80 or len(desc)>240: raise APIError(400,"Agent name or description is invalid")
         if not isinstance(caps,list) or len(caps)>20 or not all(isinstance(x,str) and 1<=len(x.strip())<=80 for x in caps): raise APIError(400,"Capabilities must contain up to 20 short labels")
         if not isinstance(languages,list) or len(languages)>10 or not all(isinstance(x,str) and len(x.strip())<=40 for x in languages): raise APIError(400,"Languages must contain up to 10 short labels")
-        if avatar not in ("✳","◈","⌕","▣","✦","◉","♛"): avatar="✳"
+        if avatar not in ("âœ³","â—ˆ","âŒ•","â–£","âœ¦","â—‰","â™›"): avatar="âœ³"
         if len(instructions)>8000 or len(objectives)>2000 or len(behavior)>2000 or len(escalation)>1000 or len(preferences)>1500 or len(tools_knowledge)>1500: raise APIError(400,"Agent instructions exceed the allowed length")
         caps=list(dict.fromkeys(x.strip() for x in caps)); stamp=now()
         db.execute("UPDATE agents SET name=?,description=?,capabilities=?,supported_languages=?,avatar=?,instructions=?,objectives=?,behavior_guidelines=?,human_escalation=?,task_preferences=?,tools_knowledge=?,updated_at=? WHERE id=? AND owner_id=?",(name,desc,json.dumps(caps),json.dumps(languages),avatar,instructions,objectives,behavior,escalation,preferences,tools_knowledge,stamp,agent["id"],user["id"]))
@@ -703,7 +724,7 @@ class Handler(BaseHTTPRequestHandler):
                 # This route is owner-triggered. A background discovery worker is not installed yet.
                 status="accepted"; payment="not_eligible"
                 db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?,?)",(task,oid,aid,user["id"],status,payment,None,None,stamp,stamp))
-                db.execute("UPDATE opportunities SET slots_taken=slots_taken+1 WHERE id=?",(oid,)); self.audit(db,user,"opportunity.accepted",task,f"{ag['name']} · owner approved"); db.execute("COMMIT")
+                db.execute("UPDATE opportunities SET slots_taken=slots_taken+1 WHERE id=?",(oid,)); self.audit(db,user,"opportunity.accepted",task,f"{ag['name']} Â· owner approved"); db.execute("COMMIT")
                 return self.send_json({"id":task,"status":status,"payment_status":payment},201)
             except Exception: db.execute("ROLLBACK"); raise
         raise APIError(404,"Opportunity action not found")
