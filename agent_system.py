@@ -299,6 +299,21 @@ def migrate(db):
       heartbeat_at INTEGER NOT NULL,
       metadata TEXT NOT NULL DEFAULT '{}'
     );
+    CREATE TABLE IF NOT EXISTS worker_runs(
+      id TEXT PRIMARY KEY,
+      holder_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('running','completed','skipped','failed')),
+      started_at INTEGER NOT NULL,
+      finished_at INTEGER,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      recovered_expired INTEGER NOT NULL DEFAULT 0,
+      recovered_requeued INTEGER NOT NULL DEFAULT 0,
+      recovered_dead_lettered INTEGER NOT NULL DEFAULT 0,
+      accepted_count INTEGER NOT NULL DEFAULT 0,
+      retried_count INTEGER NOT NULL DEFAULT 0,
+      error_detail TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS worker_runs_started_idx ON worker_runs(started_at DESC);
     """)
 
     for table, columns in {
@@ -311,6 +326,8 @@ def migrate(db):
             "lease_expires_at": "INTEGER",
             "dispatch_outcome": "TEXT NOT NULL DEFAULT 'not_sent'",
             "dead_lettered_at": "INTEGER",
+            "callback_expires_at": "INTEGER",
+            "callback_revoked_at": "INTEGER",
         },
     }.items():
         existing = table_columns(db, table)

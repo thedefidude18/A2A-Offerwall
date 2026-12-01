@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 import jwt
 from agent_system import capability_key, decrypt_secret, encrypt_secret, fetch_manifest, migrate as migrate_agent_system, slugify, validate_endpoint
 from db_compat import DB_INTEGRITY_ERROR, connect_db as compat_connect_db, enable_rls_on_public_tables, is_postgres, table_columns
-from dispatch import create_job_for_task, dispatch_job, process_job_callback, run_autopilot_cycle, run_background_worker
+from dispatch import create_job_for_task, dispatch_job, process_job_callback, revoke_job_callback, run_autopilot_cycle, run_background_worker, worker_status_summary
 from tracks_layer import ProviderUnavailable, tracks_services
 
 ROOT = Path(__file__).parent
@@ -264,6 +264,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/identity/verification" and self.command == "POST": return self.begin_identity_verification(db,user)
             if path == "/api/agent-integrations" and self.command == "GET": return self.agent_integrations()
             if path == "/api/autopilot/run" and self.command == "POST": return self.autopilot_run(db, user)
+            if path == "/api/autopilot/status" and self.command == "GET": return self.send_json(worker_status_summary(db, user["id"]))
+            if path.startswith("/api/jobs/") and path.endswith("/revoke-callback") and self.command == "POST":
+                parts = path.split("/")
+                if len(parts) == 5:
+                    try: return self.send_json(revoke_job_callback(db, parts[3], user["id"]))
+                    except KeyError: raise APIError(404, "Job not found")
             if path == "/api/agent-connections/validate" and self.command == "POST": return self.validate_agent_connection()
             if path == "/api/agent-policy/evaluate-spending" and self.command == "POST": return self.evaluate_agent_spending(db,user)
             if path == "/api/agents" and self.command == "GET": return self.agents(db, user)

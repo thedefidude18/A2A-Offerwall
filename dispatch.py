@@ -121,11 +121,12 @@ def create_job_for_task(db, *, task_id: str, opportunity_id: str, agent_id: str,
     job_id = new_id()
     raw_token = secrets.token_urlsafe(32)
     token_hash = hash_callback_token(raw_token)
+    cb_expires = min(int(deadline_at), now_ts + 86400) if deadline_at else (now_ts + 86400)
     idempotency_key = f"task-{task_id}"
     db.execute(
-        """INSERT INTO agent_jobs(id,task_id,opportunity_id,agent_id,owner_id,idempotency_key,callback_token_hash,status,attempt_count,max_attempts,next_attempt_at,deadline_at,dispatch_outcome,created_at,updated_at)
-           VALUES(?,?,?,?,?,?,?,'queued',0,3,?,?,'not_sent',?,?)""",
-        (job_id, task_id, opportunity_id, agent_id, owner_id, idempotency_key, token_hash, now_ts, deadline_at, now_ts, now_ts),
+        """INSERT INTO agent_jobs(id,task_id,opportunity_id,agent_id,owner_id,idempotency_key,callback_token_hash,callback_expires_at,status,attempt_count,max_attempts,next_attempt_at,deadline_at,dispatch_outcome,created_at,updated_at)
+           VALUES(?,?,?,?,?,?,?,?,'queued',0,3,?,?,'not_sent',?,?)""",
+        (job_id, task_id, opportunity_id, agent_id, owner_id, idempotency_key, token_hash, cb_expires, now_ts, deadline_at, now_ts, now_ts),
     )
     row = db.execute("SELECT * FROM agent_jobs WHERE id=?", (job_id,)).fetchone()
     return dict(row), raw_token
@@ -203,6 +204,7 @@ def dispatch_job(db, job_id: str, *, callback_base_url: str = "", callback_token
     opportunity = db.execute("SELECT * FROM opportunities WHERE id=?", (job["opportunity_id"],)).fetchone()
     raw_callback = callback_token or secrets.token_urlsafe(32)
     callback_hash = hash_callback_token(raw_callback)
+    cb_expires = min(int(job["deadline_at"]), now_ts + 86400) if job["deadline_at"] else (now_ts + 86400)
     attempt = int(job["attempt_count"]) + 1
     payload = {
         "job_id": job["id"],
@@ -222,8 +224,8 @@ def dispatch_job(db, job_id: str, *, callback_base_url: str = "", callback_token
         bearer = decrypt_secret(secret["ciphertext"])
         send_fn(conn["endpoint_reference"], bearer, payload)
         db.execute(
-            "UPDATE agent_jobs SET status='dispatched',dispatch_outcome='accepted',callback_token_hash=?,attempt_count=?,dispatched_at=?,last_error='',claimed_by='',lease_expires_at=NULL,updated_at=? WHERE id=?",
-            (callback_hash, attempt, now_ts, now_ts, job_id),
+            "UPDATE agent_jobs SET status='dispatched',dispatch_outcome='accepted',callback_token_hash=?,callback_expires_at=?,callback_revoked_at=NULL,attempt_count=?,dispatched_at=?,last_error='',claimed_by='',lease_expires_at=NULL,updated_at=? WHERE id=?",
+            (callback_hash, cb_expires, attempt, now_ts, now_ts, job_id),
         )
         db.execute("UPDATE tasks SET status='in_progress',updated_at=? WHERE id=? AND status='accepted'", (now_ts, job["task_id"]))
         _record_owner_event(
@@ -281,10 +283,13 @@ def process_job_callback(db, job_id: str, callback_token: str, data: dict) -> di
         raise KeyError("Job not found")
     if not verify_callback_token(callback_token, job["callback_token_hash"]):
         raise PermissionError("Invalid job callback token")
+    now_ts = int(time.time())
+    if job.get("callback_revoked_at"):
+        raise PermissionError("Job callback token has been revoked")
+    if job.get("callback_expires_at") and int(job["callback_expires_at"]) <= now_ts:
+        raise PermissionError("Job callback token has expired")
     if job["status"] in ("completed", "cancelled"):
         return dict(job)
-
-    now_ts = int(time.time())
     state = str(data.get("status", "")).strip().lower()
     if state not in ("running", "completed", "failed"):
         raise ValueError("Callback status must be running, completed, or failed")
@@ -514,14 +519,64 @@ def run_autopilot_cycle(db, *, owner_id: str | None = None, dry_run: bool = Fals
     return {"accepted": accepted, "skipped_count": len(skipped), "dry_run": dry_run}
 
 
+def revoke_job_callback(db, job_id: str, owner_id: str) -> dict:
+    """Owner-scoped revocation of a job's callback token."""
+    now_ts = int(time.time())
+    cur = db.execute(
+        "UPDATE agent_jobs SET callback_revoked_at=?,updated_at=? WHERE id=? AND owner_id=?",
+        (now_ts, now_ts, job_id, owner_id),
+    )
+    if not getattr(cur, "rowcount", 0):
+        raise KeyError("Job not found")
+    return dict(db.execute("SELECT id,task_id,status,callback_revoked_at FROM agent_jobs WHERE id=?", (job_id,)).fetchone())
+
+
+def worker_status_summary(db, owner_id: str) -> dict:
+    """Return owner-scoped job counts and global worker run telemetry."""
+    rows = db.execute(
+        "SELECT status, count(*) cnt, coalesce(sum(attempt_count),0) attempts, coalesce(sum(CASE WHEN dead_lettered_at IS NOT NULL THEN 1 ELSE 0 END),0) dead_lettered FROM agent_jobs WHERE owner_id=? GROUP BY status",
+        (owner_id,),
+    ).fetchall()
+    counts = {s: 0 for s in ("queued", "dispatched", "running", "completed", "failed", "cancelled")}
+    dead_lettered = 0
+    total_attempts = 0
+    for row in rows:
+        counts[row["status"]] = int(row["cnt"])
+        dead_lettered += int(row["dead_lettered"])
+        total_attempts += int(row["attempts"])
+    last_run = db.execute(
+        "SELECT id,status,started_at,finished_at,duration_ms,accepted_count,retried_count,recovered_expired,recovered_requeued,recovered_dead_lettered FROM worker_runs ORDER BY started_at DESC LIMIT 1"
+    ).fetchone()
+    last_ok = db.execute(
+        "SELECT finished_at FROM worker_runs WHERE status='completed' ORDER BY started_at DESC LIMIT 1"
+    ).fetchone()
+    return {
+        "jobs": {**counts, "dead_lettered": dead_lettered, "total_attempts": total_attempts},
+        "worker": {
+            "last_run": dict(last_run) if last_run else None,
+            "last_success_at": last_ok["finished_at"] if last_ok else None,
+        },
+    }
+
+
 def run_background_worker(db, *, holder_id: str | None = None, callback_base_url: str = "", max_agents: int = 20, max_jobs: int = 10, max_seconds: float = 20.0, lease_ttl: int = 55, stale_after_seconds: int = 900, poster: Callable | None = None) -> dict:
     """Protected scheduled worker tick with lease locking, recovery, discovery, and retry dispatch."""
     worker_id = holder_id or f"worker-{new_id()}"
+    run_id = new_id()
     now_ts = int(time.time())
+    start_mono = time.monotonic()
     if not acquire_worker_lease(db, "autopilot_worker", worker_id, lease_ttl, now_ts=now_ts):
-        return {"ok": True, "skipped": True, "reason": "lease_held"}
+        db.execute(
+            "INSERT INTO worker_runs(id,holder_id,status,started_at,finished_at,duration_ms) VALUES(?,?,'skipped',?,?,0)",
+            (run_id, worker_id, now_ts, now_ts),
+        )
+        return {"ok": True, "skipped": True, "reason": "lease_held", "run_id": run_id}
 
-    deadline_mono = time.monotonic() + max(1.0, float(max_seconds))
+    db.execute(
+        "INSERT INTO worker_runs(id,holder_id,status,started_at) VALUES(?,?,'running',?)",
+        (run_id, worker_id, now_ts),
+    )
+    deadline_mono = start_mono + max(1.0, float(max_seconds))
     try:
         recovery = recover_stale_jobs(db, stale_after_seconds=stale_after_seconds, now_ts=now_ts)
         cycle = run_autopilot_cycle(
@@ -541,13 +596,31 @@ def run_background_worker(db, *, holder_id: str | None = None, callback_base_url
                     break
                 updated = dispatch_job(db, job["id"], callback_base_url=callback_base_url, poster=poster)
                 retried.append({"job_id": updated["id"], "status": updated["status"], "attempt_count": updated["attempt_count"]})
+        fin_ts = int(time.time())
+        dur_ms = int((time.monotonic() - start_mono) * 1000)
+        db.execute(
+            """UPDATE worker_runs
+               SET status='completed',finished_at=?,duration_ms=?,recovered_expired=?,recovered_requeued=?,recovered_dead_lettered=?,accepted_count=?,retried_count=?
+               WHERE id=?""",
+            (fin_ts, dur_ms, recovery["expired"], recovery["requeued"], recovery["dead_lettered"], len(cycle["accepted"]), len(retried), run_id),
+        )
         return {
             "ok": True,
             "skipped": False,
+            "run_id": run_id,
+            "duration_ms": dur_ms,
             "holder_id": worker_id,
             "recovery": recovery,
             "autopilot": {"accepted_count": len(cycle["accepted"]), "accepted": cycle["accepted"]},
             "retried": retried,
         }
+    except Exception as exc:
+        fin_ts = int(time.time())
+        dur_ms = int((time.monotonic() - start_mono) * 1000)
+        db.execute(
+            "UPDATE worker_runs SET status='failed',finished_at=?,duration_ms=?,error_detail=? WHERE id=?",
+            (fin_ts, dur_ms, type(exc).__name__, run_id),
+        )
+        raise
     finally:
         release_worker_lease(db, "autopilot_worker", worker_id)
