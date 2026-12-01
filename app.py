@@ -416,8 +416,8 @@ class Handler(BaseHTTPRequestHandler):
         caps=list(dict.fromkeys(x.strip() for x in caps)); languages=list(dict.fromkeys(x.strip() for x in languages if x.strip()))
         instructions=str(data.get("instructions","")); objectives=str(data.get("objectives","")); behavior=str(data.get("behavior_guidelines","")); escalation=str(data.get("human_escalation","")); preferences=str(data.get("task_preferences","")); tools_knowledge=str(data.get("tools_knowledge",""))
         if len(instructions)>8000 or len(objectives)>2000 or len(behavior)>2000 or len(escalation)>1000 or len(preferences)>1500 or len(tools_knowledge)>1500: raise APIError(400,"Agent instructions exceed the allowed length")
-        avatar=str(data.get("avatar","âœ³"));
-        if avatar not in ("âœ³","â—ˆ","âŒ•","â–£","âœ¦","â—‰","â™›"): avatar="âœ³"
+        avatar=str(data.get("avatar","✳"));
+        if avatar not in ("✳","◈","⌕","▣","✦","◉","♛"): avatar="✳"
         endpoint=str(data.get("endpoint_reference","")).strip(); credential=str(data.get("credential","")); manifest=None; ciphertext=None; health="owner_managed"; runtime_status="owner_managed"; external_id=""; conn_type="native_profile"; auth_method="none"
         if runtime=="External REST":
             conn_type="rest_v1"; auth_method="bearer"
@@ -491,11 +491,11 @@ class Handler(BaseHTTPRequestHandler):
         raise APIError(404,"Agent action not found")
 
     def update_agent(self,db,user,agent):
-        data=self.body(); name=str(data.get("name",agent["name"])).strip(); desc=str(data.get("description",agent["description"])).strip(); caps=data.get("capabilities",json.loads(agent["capabilities"] or "[]")); languages=data.get("supported_languages",json.loads(agent["supported_languages"] or "[]")); avatar=str(data.get("avatar",agent["avatar"] or "âœ³")); instructions=str(data.get("instructions",agent["instructions"] or "")); objectives=str(data.get("objectives",agent["objectives"] or "")); behavior=str(data.get("behavior_guidelines",agent["behavior_guidelines"] or "")); escalation=str(data.get("human_escalation",agent["human_escalation"] or "")); preferences=str(data.get("task_preferences",agent["task_preferences"] or "")); tools_knowledge=str(data.get("tools_knowledge",agent["tools_knowledge"] or ""))
+        data=self.body(); name=str(data.get("name",agent["name"])).strip(); desc=str(data.get("description",agent["description"])).strip(); caps=data.get("capabilities",json.loads(agent["capabilities"] or "[]")); languages=data.get("supported_languages",json.loads(agent["supported_languages"] or "[]")); avatar=str(data.get("avatar",agent["avatar"] or "✳")); instructions=str(data.get("instructions",agent["instructions"] or "")); objectives=str(data.get("objectives",agent["objectives"] or "")); behavior=str(data.get("behavior_guidelines",agent["behavior_guidelines"] or "")); escalation=str(data.get("human_escalation",agent["human_escalation"] or "")); preferences=str(data.get("task_preferences",agent["task_preferences"] or "")); tools_knowledge=str(data.get("tools_knowledge",agent["tools_knowledge"] or ""))
         if not name or len(name)>80 or len(desc)>240: raise APIError(400,"Agent name or description is invalid")
         if not isinstance(caps,list) or len(caps)>20 or not all(isinstance(x,str) and 1<=len(x.strip())<=80 for x in caps): raise APIError(400,"Capabilities must contain up to 20 short labels")
         if not isinstance(languages,list) or len(languages)>10 or not all(isinstance(x,str) and len(x.strip())<=40 for x in languages): raise APIError(400,"Languages must contain up to 10 short labels")
-        if avatar not in ("âœ³","â—ˆ","âŒ•","â–£","âœ¦","â—‰","â™›"): avatar="âœ³"
+        if avatar not in ("✳","◈","⌕","▣","✦","◉","♛"): avatar="✳"
         if len(instructions)>8000 or len(objectives)>2000 or len(behavior)>2000 or len(escalation)>1000 or len(preferences)>1500 or len(tools_knowledge)>1500: raise APIError(400,"Agent instructions exceed the allowed length")
         caps=list(dict.fromkeys(x.strip() for x in caps)); stamp=now()
         db.execute("UPDATE agents SET name=?,description=?,capabilities=?,supported_languages=?,avatar=?,instructions=?,objectives=?,behavior_guidelines=?,human_escalation=?,task_preferences=?,tools_knowledge=?,updated_at=? WHERE id=? AND owner_id=?",(name,desc,json.dumps(caps),json.dumps(languages),avatar,instructions,objectives,behavior,escalation,preferences,tools_knowledge,stamp,agent["id"],user["id"]))
@@ -724,7 +724,7 @@ class Handler(BaseHTTPRequestHandler):
                 # This route is owner-triggered. A background discovery worker is not installed yet.
                 status="accepted"; payment="not_eligible"
                 db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?,?)",(task,oid,aid,user["id"],status,payment,None,None,stamp,stamp))
-                db.execute("UPDATE opportunities SET slots_taken=slots_taken+1 WHERE id=?",(oid,)); self.audit(db,user,"opportunity.accepted",task,f"{ag['name']} Â· owner approved"); db.execute("COMMIT")
+                db.execute("UPDATE opportunities SET slots_taken=slots_taken+1 WHERE id=?",(oid,)); self.audit(db,user,"opportunity.accepted",task,f"{ag['name']} · owner approved"); db.execute("COMMIT")
                 return self.send_json({"id":task,"status":status,"payment_status":payment},201)
             except Exception: db.execute("ROLLBACK"); raise
         raise APIError(404,"Opportunity action not found")

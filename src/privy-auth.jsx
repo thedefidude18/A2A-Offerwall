@@ -22,7 +22,7 @@ function PrivyBridge() {
     if (button) button.disabled = false;
     if (!ready) {
       if (status && !status.textContent) {
-        status.textContent = 'Connecting securely to Privyâ€¦';
+        status.textContent = 'Connecting securely to Privy…';
         status.hidden = false;
         status.dataset.state = 'loading';
       }
