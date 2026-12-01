@@ -1,0 +1,14 @@
+{
+  "dependencies": {
+    "@privy-io/react-auth": "^3.52.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vite": "^8.4.0"
+  },
+  "type": "module",
+  "scripts": {
+    "build:auth": "vite build --config vite.auth.config.js",
+    "build": "npm run build:auth"
+  }
+}
+

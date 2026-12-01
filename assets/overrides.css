@@ -1,0 +1,12 @@
+.trust-item{appearance:none;width:100%;text-align:left;border:0;background:transparent;color:inherit;font-family:inherit}
+.trust-item:hover{background:#fbfaff}
+.filter-pill{font-family:inherit}
+.market-filters{scroll-behavior:smooth}
+.home-grid .offer-card{min-height:198px}
+.market-right .side-panel .control-line:first-of-type{border-top:0}
+.hero-float{cursor:default}
+.mobile-nav .nav-item{display:flex}
+.trust-item+.trust-item{border-left:1px solid var(--line)}
+@media(max-width:880px){.sidebar .nav-item:not(.active){display:flex}}
+@media(max-width:650px){.trust-strip .trust-item{border-left:0}.market-right{align-items:stretch}.market-right .side-panel{min-height:110px}.home-grid .offer-card{min-height:178px}.global-search{min-width:72px}}
+

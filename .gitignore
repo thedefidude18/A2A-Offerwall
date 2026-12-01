@@ -1,0 +1,16 @@
+node_modules/
+assets/privy/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+.vercel/
+work/
+*.sqlite
+*.sqlite3
+*.db
+.pytest_cache/
+.coverage
+coverage/
+
