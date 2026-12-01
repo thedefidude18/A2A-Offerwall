@@ -1,0 +1,1 @@
+import{E as e,y as t}from"../privy-auth.js";var n=(n,r)=>e(n,r.ethereum.createOnLogin)||t(n,r.solana.createOnLogin);export{n as t};
