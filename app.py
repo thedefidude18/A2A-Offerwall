@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import jwt
 from agent_system import capability_key, decrypt_secret, encrypt_secret, fetch_manifest, migrate as migrate_agent_system, slugify, validate_endpoint
 from db_compat import DB_INTEGRITY_ERROR, connect_db as compat_connect_db, enable_rls_on_public_tables, is_postgres, table_columns
+from dispatch import create_job_for_task, dispatch_job, process_job_callback, run_autopilot_cycle
 from tracks_layer import ProviderUnavailable, tracks_services
 
 ROOT = Path(__file__).parent
@@ -248,6 +249,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/auth/privy" and self.command == "POST": return self.privy_login(db)
             if path == "/api/auth/logout" and self.command == "POST": return self.logout(db)
             if path == "/api/webhooks/self-id" and self.command == "POST": return self.self_id_webhook(db)
+            if path.startswith("/api/jobs/") and path.endswith("/callback") and self.command == "POST":
+                parts = path.split("/")
+                if len(parts) == 5:
+                    return self.job_callback(db, parts[3])
             user = self.require_user(db)
             if path == "/api/me": return self.send_json({"id": user["id"], "email": None if user.get("privy_user_id") else user["email"], "identity_status": user["identity_status"], "auth_provider": "privy" if user.get("privy_user_id") else "password"})
             if path == "/api/overview": return self.overview(db, user)
@@ -257,6 +262,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/identity/trust" and self.command == "GET": return self.identity_trust(db,user)
             if path == "/api/identity/verification" and self.command == "POST": return self.begin_identity_verification(db,user)
             if path == "/api/agent-integrations" and self.command == "GET": return self.agent_integrations()
+            if path == "/api/autopilot/run" and self.command == "POST": return self.autopilot_run(db, user)
             if path == "/api/agent-connections/validate" and self.command == "POST": return self.validate_agent_connection()
             if path == "/api/agent-policy/evaluate-spending" and self.command == "POST": return self.evaluate_agent_spending(db,user)
             if path == "/api/agents" and self.command == "GET": return self.agents(db, user)
@@ -342,7 +348,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def agent_integrations(self):
         readiness=tracks_services.readiness()
-        self.send_json({"external_rest":{"available":True,"protocol_version":"1.0","credential_storage":bool(os.environ.get("A2A_SECRET_ENCRYPTION_KEY"))},"mcp":{"available":False,"status":"adapter_pending"},"managed_runtime":{"available":False,"status":"not_configured"},"self_id":{"available":readiness["identity"]["configured"],"status":readiness["identity"]["status"]},"altana":{"available":readiness["wallet"]["configured"],"status":readiness["wallet"]["status"],"browser_sdk_available":True,"session_secret_storage":bool(os.environ.get("A2A_SECRET_ENCRYPTION_KEY"))},"agentvault_x402":{"available":readiness["payments"]["configured"],"status":readiness["payments"]["status"]},"autopilot":{"available":False,"status":"no_job_runner"}})
+        self.send_json({"external_rest":{"available":True,"protocol_version":"1.0","credential_storage":bool(os.environ.get("A2A_SECRET_ENCRYPTION_KEY"))},"mcp":{"available":False,"status":"adapter_pending"},"managed_runtime":{"available":False,"status":"not_configured"},"self_id":{"available":readiness["identity"]["configured"],"status":readiness["identity"]["status"]},"altana":{"available":readiness["wallet"]["configured"],"status":readiness["wallet"]["status"],"browser_sdk_available":True,"session_secret_storage":bool(os.environ.get("A2A_SECRET_ENCRYPTION_KEY"))},"agentvault_x402":{"available":readiness["payments"]["configured"],"status":readiness["payments"]["status"]},"autopilot":{"available":True,"status":"owner_triggered_and_callback_ready"}})
+
+    def autopilot_run(self,db,user):
+        data=self.body(); dry_run=bool(data.get("dry_run",False))
+        host=self.headers.get("Host",""); scheme="https" if os.environ.get("A2A_SECURE_COOKIE")=="1" else "http"
+        base_url=f"{scheme}://{host}" if host else ""
+        result=run_autopilot_cycle(db,owner_id=user["id"],dry_run=dry_run,callback_base_url=base_url)
+        for item in result.get("accepted",[]):
+            if not dry_run and item.get("task_id"):
+                self.audit(db,user,"autopilot.accepted",item["task_id"],f"job={item.get('job_id','')}")
+        self.send_json(result)
+
+    def job_callback(self,db,job_id):
+        auth=self.headers.get("Authorization",""); scheme,_,token=auth.partition(" ")
+        if scheme.lower()!="bearer" or not token:
+            raise APIError(401,"Job callback bearer token is required")
+        try:
+            job=process_job_callback(db,job_id,token,self.body())
+        except KeyError: raise APIError(404,"Job not found")
+        except PermissionError: raise APIError(403,"Invalid job callback token")
+        except ValueError as exc: raise APIError(400,str(exc))
+        self.send_json({"ok":True,"job_id":job["id"],"status":job["status"],"task_id":job["task_id"]})
 
     def tracks_readiness(self,db,user):
         readiness=tracks_services.readiness()
@@ -533,6 +560,9 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts)==4 and self.command=="GET": return self.send_json(self.agent_summary(db,user,aid))
         if len(parts)==4 and self.command=="PATCH": return self.update_agent(db,user,agent)
         if len(parts)==5 and parts[4]=="services" and self.command=="POST": return self.create_agent_service(db,user,aid)
+        if len(parts)==5 and parts[4]=="jobs" and self.command=="GET":
+            rows=db.execute("SELECT id,task_id,opportunity_id,status,attempt_count,max_attempts,next_attempt_at,deadline_at,last_error,result_summary,dispatched_at,completed_at,created_at,updated_at FROM agent_jobs WHERE agent_id=? AND owner_id=? ORDER BY created_at DESC LIMIT 50",(aid,user["id"])).fetchall()
+            return self.send_json([dict(r) for r in rows])
         if len(parts)==5 and parts[4]=="activity" and self.command=="GET":
             rows=db.execute("SELECT event_type,event_metadata,created_at FROM agent_activity WHERE agent_id=? AND owner_id=? ORDER BY created_at DESC LIMIT 100",(aid,user["id"])).fetchall()
             return self.send_json([{**dict(row),"event_metadata":json.loads(row["event_metadata"] or "{}")} for row in rows])
@@ -956,6 +986,14 @@ class Handler(BaseHTTPRequestHandler):
         else:
             task=db.execute("SELECT * FROM tasks WHERE id=? AND owner_id=?",(tid,user["id"])).fetchone()
         if not task: raise APIError(404,"Task not found")
+        if len(parts)==5 and parts[4]=="dispatch" and self.command=="POST":
+            if task["status"] not in ("accepted","in_progress"): raise APIError(409,"Task cannot be dispatched in its current state")
+            op=db.execute("SELECT deadline FROM opportunities WHERE id=?",(task["opportunity_id"],)).fetchone()
+            job,raw_token=create_job_for_task(db,task_id=tid,opportunity_id=task["opportunity_id"],agent_id=task["agent_id"],owner_id=user["id"],deadline_at=op["deadline"] if op else None)
+            host=self.headers.get("Host",""); scheme="https" if os.environ.get("A2A_SECURE_COOKIE")=="1" else "http"
+            dispatched=dispatch_job(db,job["id"],callback_base_url=f"{scheme}://{host}" if host else "",callback_token=raw_token)
+            self.audit(db,user,"task.dispatched",tid,dispatched["status"])
+            return self.send_json({"job_id":dispatched["id"],"status":dispatched["status"],"attempt_count":dispatched["attempt_count"],"last_error":dispatched["last_error"]})
         if len(parts)==5 and parts[4]=="submit" and self.command=="POST":
             data=self.body(); evidence=str(data.get("evidence","")).strip()
             if not evidence or len(evidence)>12000: raise APIError(400,"Add evidence (up to 12,000 characters)")

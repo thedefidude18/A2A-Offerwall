@@ -63,6 +63,7 @@ def migrate(db):
             "spending_window_seconds": "INTEGER NOT NULL DEFAULT 86400",
             "max_requests_per_window": "INTEGER NOT NULL DEFAULT 0",
             "policy_status": "TEXT NOT NULL DEFAULT 'inactive'",
+            "max_concurrent_tasks": "INTEGER NOT NULL DEFAULT 3",
         },
     }
     for table, columns in additions.items():
@@ -267,6 +268,29 @@ def migrate(db):
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS financial_audit_owner_idx ON financial_audit_log(owner_id,agent_id,created_at DESC);
+    CREATE TABLE IF NOT EXISTS agent_jobs(
+      id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+      opportunity_id TEXT NOT NULL REFERENCES opportunities(id),
+      agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+      owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      idempotency_key TEXT NOT NULL,
+      callback_token_hash TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('queued','dispatched','running','completed','failed','cancelled')),
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      next_attempt_at INTEGER NOT NULL DEFAULT 0,
+      deadline_at INTEGER,
+      last_error TEXT NOT NULL DEFAULT '',
+      result_summary TEXT NOT NULL DEFAULT '',
+      dispatched_at INTEGER,
+      completed_at INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      UNIQUE(agent_id,idempotency_key)
+    );
+    CREATE INDEX IF NOT EXISTS agent_jobs_queue_idx ON agent_jobs(status,next_attempt_at);
+    CREATE INDEX IF NOT EXISTS agent_jobs_agent_idx ON agent_jobs(agent_id,status,created_at DESC);
     """)
 
     for table, columns in {
@@ -426,6 +450,43 @@ def fetch_manifest(endpoint: str, bearer_token: str, resolver: Callable | None =
         return validate_manifest(json.loads(body.decode("utf-8")))
     except (OSError, ssl.SSLError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("Could not complete the secure agent handshake") from exc
+    finally:
+        connection.close()
+
+
+def post_agent_job(endpoint: str, bearer_token: str, payload: dict, resolver: Callable | None = None, timeout: float = 8.0) -> dict:
+    """Dispatch an accepted marketplace job to an External REST agent over pinned HTTPS."""
+    parsed, addresses = validate_endpoint(endpoint, resolver)
+    token = str(bearer_token or "")
+    if not token or len(token) > 4096 or "\r" in token or "\n" in token:
+        raise ValueError("A valid connector bearer token is required")
+    path = (parsed.path.rstrip("/") + "/agent/jobs") or "/agent/jobs"
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    connection = _PinnedHTTPSConnection(parsed.hostname, parsed.port or 443, addresses[0], timeout)
+    try:
+        connection.request(
+            "POST",
+            path,
+            body=body,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                "X-A2A-Protocol-Version": PROTOCOL_VERSION,
+                "User-Agent": "A2A-Offerwall-Connector/1",
+            },
+        )
+        response = connection.getresponse()
+        raw = response.read(MAX_MANIFEST_BYTES)
+        if response.status not in (200, 201, 202):
+            raise ValueError(f"Agent endpoint returned HTTP {response.status}")
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            data = {}
+        return data if isinstance(data, dict) else {}
+    except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+        raise ValueError("Could not reach the external agent endpoint") from exc
     finally:
         connection.close()
 
