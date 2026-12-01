@@ -26,3 +26,12 @@
 .leaderboard-table-empty strong{color:#303653;font-size:15px}
 .leaderboard-table-empty span{font-size:14px;line-height:1.5}
 @media(max-width:650px){.header-dashboard-link{padding:0 7px}.header-profile-link{width:34px;padding:0}.header-profile-link #profile-email{display:none}.top-actions .notif{display:none}#header-signout{display:none}.leaderboard-summary{align-items:flex-start;flex-direction:column}}
+
+
+.ticker-wrap{min-width:0}
+.opportunity-ticker{flex:1;min-width:0;scroll-snap-type:x proximity;overscroll-behavior-inline:contain;touch-action:pan-x}
+.ticker-item{scroll-snap-align:start}
+.ticker-controls{display:flex;align-items:center;gap:5px;flex:none}
+.ticker-controls button{display:grid;place-items:center;width:30px;height:30px;border:1px solid #e5e2f2;border-radius:8px;background:#fff;color:#6451bd;font-size:18px;line-height:1}
+.ticker-controls button:hover{background:#f5f2ff;border-color:#cfc5fa}
+@media(max-width:640px){.ticker-controls button{width:27px;height:27px}.opportunity-ticker{scrollbar-width:none}}
