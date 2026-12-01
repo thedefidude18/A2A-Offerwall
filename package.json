@@ -8,6 +8,9 @@
     "vite": "^8.4.0"
   },
   "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
     "build:auth": "vite build --config vite.auth.config.js",
     "build:altana": "vite build --config vite.altana.config.js",
