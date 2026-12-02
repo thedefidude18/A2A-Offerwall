@@ -198,7 +198,7 @@ class AgentApiTests(unittest.TestCase):
             class Identity:
                 name="Self ID test adapter"
                 available=True
-                def begin_verification(self,**kwargs): return {"status":"pending","provider_reference":"verify-owner-a"}
+                def begin_verification(self,**kwargs): return {"status":"pending","provider_reference":"verify-owner-a","session_token":"private-session-token","qr_url":"https://self.xyz/verify/session"}
                 def verify_callback(self,**kwargs): return {"status":"verified","provider_reference":"verify-owner-a","proof_reference":"proof-owner-a","expires_at":app.now()+3600}
             app.tracks_services=TracksServices(identity=Identity())
             harness = HandlerHarness({
@@ -210,6 +210,7 @@ class AgentApiTests(unittest.TestCase):
             self.assertEqual(harness.status, 201)
             agent_id = harness.response["id"]
             self.assertEqual(harness.response["status"], "active")
+            harness.data={"human_address":"0x1111111111111111111111111111111111111111"}
             app.Handler.begin_identity_verification(harness,db,owner)
             self.assertEqual(harness.status,202)
             harness.headers={"X-Self-Signature":"provider-signed"}

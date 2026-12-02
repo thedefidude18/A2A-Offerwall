@@ -147,7 +147,7 @@ class AdMarketplaceSqliteTests(unittest.TestCase):
             })
         self.assertEqual(ctx.exception.status, 400)
 
-        # 3. Unverified Self ID cannot publish campaign, but can save draft
+        # 3. Unverified Self ID cannot create a campaign, including a draft
         with self.assertRaises(app.APIError) as ctx2:
             self._call("/api/advertiser/campaigns", "POST", unverified, {
                 "campaign_name": "Blocked Publish", "product_name": "App", "description": "Desc",
@@ -155,13 +155,13 @@ class AdMarketplaceSqliteTests(unittest.TestCase):
                 "reward_per_conversion": "2", "max_conversions": 10, "total_budget": "20",
             })
         self.assertEqual(ctx2.exception.status, 403)
-        st, draft = self._call("/api/advertiser/campaigns", "POST", unverified, {
-            "campaign_name": "Draft OK", "product_name": "App", "description": "Desc",
-            "objective": "registrations", "reward_model": "cpa", "reward_asset": "USDT",
-            "reward_per_conversion": "2", "max_conversions": 10, "total_budget": "20", "save_as_draft": True,
-        })
-        self.assertEqual(st, 201)
-        self.assertEqual(draft["status"], "draft")
+        with self.assertRaises(app.APIError) as ctx3:
+            self._call("/api/advertiser/campaigns", "POST", unverified, {
+                "campaign_name": "Draft blocked", "product_name": "App", "description": "Desc",
+                "objective": "registrations", "reward_model": "cpa", "reward_asset": "USDT",
+                "reward_per_conversion": "2", "max_conversions": 10, "total_budget": "20", "save_as_draft": True,
+            })
+        self.assertEqual(ctx3.exception.status, 403)
 
         # 4. Dual-role user creates advertiser campaign + multiple publisher offers
         st, camp = self._call("/api/advertiser/campaigns", "POST", owner, {
@@ -307,6 +307,63 @@ class AdMarketplaceSqliteTests(unittest.TestCase):
         with self.assertRaises(app.APIError) as ctx:
             app.Handler.create_agent(h4, self.db, owner)
         self.assertEqual(ctx.exception.status, 409)
+
+    def test_self_id_gate_for_all_offer_creation(self):
+        unverified = _seed_user(self.db, "unverified-offer@example.com", verified=False)
+        agent = _seed_agent(self.db, unverified["id"], "UnverifiedBot", autopilot=0)
+
+        # 1. Marketplace offer / survey blocked without Self ID
+        h_opp = _Harness({"title": "Survey", "description": "Test", "category": "Research", "reward_amount": "5", "currency": "cNGN", "slots": 1}, user=unverified)
+        with self.assertRaises(app.APIError) as ctx_opp:
+            app.Handler.create_opportunity(h_opp, self.db, unverified)
+        self.assertEqual(ctx_opp.exception.status, 403)
+        self.assertIn("Self ID", ctx_opp.exception.message)
+
+        # 2. Agent service offer blocked without Self ID
+        h_svc = _Harness({"title": "Agent audit", "description": "Test", "category": "Research", "pricing_model": "free"}, user=unverified)
+        with self.assertRaises(app.APIError) as ctx_svc:
+            app.Handler.create_agent_service(h_svc, self.db, unverified, agent["id"])
+        self.assertEqual(ctx_svc.exception.status, 403)
+        self.assertIn("Self ID", ctx_svc.exception.message)
+
+        # 3. Advertiser campaign blocked without Self ID
+        with self.assertRaises(app.APIError) as ctx_adv:
+            self._call("/api/advertiser/campaigns", "POST", unverified, {
+                "campaign_name": "Survey Drive", "product_name": "Wallet", "description": "Complete survey",
+                "objective": "registrations", "reward_model": "cpa", "reward_asset": "cNGN",
+                "reward_per_conversion": "2", "max_conversions": 5, "total_budget": "10",
+            })
+        self.assertEqual(ctx_adv.exception.status, 403)
+        self.assertIn("Self ID", ctx_adv.exception.message)
+
+        # 4. Publisher distribution offer blocked without Self ID
+        with self.assertRaises(app.APIError) as ctx_pub:
+            self._call("/api/publisher/offers", "POST", unverified, {
+                "publisher_name": "PubNet", "title": "Survey slot", "description": "Promote survey",
+                "channel_type": "telegram_channel", "pricing_model": "fixed_placement", "price_amount": "10", "asset": "cNGN",
+            })
+        self.assertEqual(ctx_pub.exception.status, 403)
+        self.assertIn("Self ID", ctx_pub.exception.message)
+
+        # 5. Once Self ID is verified on the account, creating offers succeeds
+        self.db.execute("UPDATE users SET identity_status='verified' WHERE id=?", (unverified["id"],))
+        verified_user = dict(self.db.execute("SELECT * FROM users WHERE id=?", (unverified["id"],)).fetchone())
+        h_opp_ok = _Harness({"title": "Survey", "description": "Test", "category": "Research", "reward_amount": "5", "currency": "cNGN", "slots": 1}, user=verified_user)
+        app.Handler.create_opportunity(h_opp_ok, self.db, verified_user)
+        self.assertEqual(h_opp_ok.status_code, 201)
+        code, adv_ok = self._call("/api/advertiser/campaigns", "POST", verified_user, {
+            "campaign_name": "Survey Drive", "product_name": "Wallet", "description": "Complete survey",
+            "objective": "registrations", "reward_model": "cpa", "reward_asset": "cNGN",
+            "reward_per_conversion": "2", "max_conversions": 5, "total_budget": "10",
+        })
+        self.assertEqual(code, 201)
+        self.assertEqual(adv_ok["status"], "published")
+        code_pub, pub_ok = self._call("/api/publisher/offers", "POST", verified_user, {
+            "publisher_name": "PubNet", "title": "Survey slot", "description": "Promote survey",
+            "channel_type": "telegram_channel", "pricing_model": "fixed_placement", "price_amount": "10", "asset": "cNGN",
+        })
+        self.assertEqual(code_pub, 201)
+        self.assertEqual(pub_ok["status"], "published")
 
 
 class LivePostgresRlsTests(unittest.TestCase):

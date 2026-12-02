@@ -141,42 +141,49 @@
       if (selectedType === 'advertiser') {
         r.innerHTML = `<div class="modal-backdrop"><form class="modal modal-wide" id="adv-create-form">
           <button type="button" class="modal-close">×</button>
-          <div class="modal-step-bar"><button type="button" class="btn small" id="offer-back-type">← Change type</button><span>Advertiser Campaign</span></div>
-          <h2>Create an advertiser campaign</h2>
+          <div class="modal-step-bar"><button type="button" class="btn small" id="offer-back-type">← Back</button><span>Advertiser Campaign</span></div>
+          <h2>Create campaign</h2>
           <div class="offer-form-row-2">
-            <label>Campaign name<input name="campaign_name" required maxlength="120" placeholder="e.g. Q4 Wallet Signup Drive"></label>
-            <label>Advertiser / business name<input name="advertiser_name" required maxlength="80" value="${esc(state.profile?.display_name || '')}" placeholder="Your brand or studio"></label>
+            <label>Campaign name<input name="campaign_name" required maxlength="120" placeholder="e.g. Wallet Signup Drive"></label>
+            <label>Product / service<input name="product_name" required maxlength="120" placeholder="What are you promoting?"></label>
           </div>
-          <div class="offer-form-row-2">
-            <label>Product or service advertised<input name="product_name" required maxlength="120" placeholder="Product name"></label>
-            <label>Landing page URL<input name="landing_page_url" type="url" placeholder="https://example.com"></label>
-          </div>
-          <label>Campaign description<textarea name="description" required rows="2" placeholder="Campaign message, target outcome, and conversion criteria"></textarea></label>
+          <label>Description<textarea name="description" required rows="2" placeholder="Target outcome and conversion criteria"></textarea></label>
           <div class="offer-form-row-3">
-            <label>Objective<select name="objective">${OBJECTIVES.map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
-            <label>Reward model<select name="reward_model">${ADV_REWARD_MODELS.map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
+            <label>Reward / action<input name="reward_per_conversion" id="adv-rpc" type="number" min="0.000001" step="0.000001" value="2" required></label>
+            <label>Max conversions<input name="max_conversions" id="adv-maxc" type="number" min="1" value="50" required></label>
             <label>Asset<select name="reward_asset"><option>cNGN</option><option>USDT</option><option>CELO</option></select></label>
           </div>
-          <div class="offer-form-row-3">
-            <label>Reward per conversion<input name="reward_per_conversion" id="adv-rpc" type="number" min="0.000001" step="0.000001" value="2" required></label>
-            <label>Max conversions<input name="max_conversions" id="adv-maxc" type="number" min="1" value="50" required></label>
-            <label>Total budget<input name="total_budget" id="adv-budget" type="number" min="0.000001" step="0.000001" value="100" required></label>
-          </div>
-          <div class="offer-form-row-3">
-            <label>Target geography<input name="target_geography" value="Global" placeholder="e.g. Nigeria, Global"></label>
-            <label>Target audience<input name="target_audience" placeholder="e.g. Fintech users, builders"></label>
-            <label>Optional agent<select name="agent_id"><option value="">Owner direct (no agent)</option>${agentOptions}</select></label>
-          </div>
-          <div class="campaign-liability-box" id="adv-liability-box">Projected max liability: <b>100 cNGN</b> · Payment status: <em>Configured only (not funded until authorized)</em></div>
+          <details class="wizard-advanced">
+            <summary>Targeting, URL &amp; agent (optional)</summary>
+            <div class="offer-form-row-2">
+              <label>Business name<input name="advertiser_name" required maxlength="80" value="${esc(state.profile?.display_name || 'Studio')}" placeholder="Your brand"></label>
+              <label>Landing URL<input name="landing_page_url" type="url" placeholder="https://example.com"></label>
+            </div>
+            <div class="offer-form-row-3">
+              <label>Objective<select name="objective">${OBJECTIVES.map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
+              <label>Reward model<select name="reward_model">${ADV_REWARD_MODELS.map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
+              <label>Total budget<input name="total_budget" id="adv-budget" type="number" min="0.000001" step="0.000001" value="100" required></label>
+            </div>
+            <div class="offer-form-row-3">
+              <label>Geography<input name="target_geography" value="Global"></label>
+              <label>Audience<input name="target_audience" placeholder="Builders, fintech"></label>
+              <label>Agent<select name="agent_id"><option value="">Owner direct</option>${agentOptions}</select></label>
+            </div>
+          </details>
+          <div class="campaign-liability-box" id="adv-liability-box">Max budget: <b>100 cNGN</b></div>
           <div id="offer-form-error" class="wizard-result error hidden"></div>
-          <div class="modal-actions"><button type="button" class="btn cancel">Cancel</button><button type="button" class="btn" id="adv-save-draft">Save draft</button><button type="submit" class="btn primary">Publish campaign</button></div>
+          <div class="modal-actions"><button type="button" class="btn cancel">Cancel</button><button type="button" class="btn" id="adv-save-draft">Save draft</button><button type="submit" class="btn primary">Publish</button></div>
         </form></div>`;
         bindShell();
         const form = r.querySelector('#adv-create-form'), errBox = r.querySelector('#offer-form-error'), liabBox = r.querySelector('#adv-liability-box');
+        let budgetEdited = false;
+        form.total_budget.oninput = () => { budgetEdited = true; };
         const updateLiab = () => {
           const rpc = Number(form.reward_per_conversion.value || 0), maxc = Number(form.max_conversions.value || 0), asset = form.reward_asset.value;
-          const proj = (rpc * maxc).toLocaleString('en-US', { maximumFractionDigits: 6 });
-          liabBox.innerHTML = `Projected max liability: <b>${proj} ${esc(asset)}</b> · Payment status: <em>Configured only (not funded until authorized)</em>`;
+          const total = rpc * maxc;
+          if (!budgetEdited && total > 0) form.total_budget.value = Number(total.toFixed(6));
+          const proj = (Number(form.total_budget.value || total)).toLocaleString('en-US', { maximumFractionDigits: 6 });
+          liabBox.innerHTML = `Max budget: <b>${proj} ${esc(asset)}</b>`;
         };
         form.reward_per_conversion.oninput = updateLiab;
         form.max_conversions.oninput = updateLiab;
@@ -219,31 +226,33 @@
       if (selectedType === 'publisher') {
         r.innerHTML = `<div class="modal-backdrop"><form class="modal modal-wide" id="pub-create-form">
           <button type="button" class="modal-close">×</button>
-          <div class="modal-step-bar"><button type="button" class="btn small" id="offer-back-type">← Change type</button><span>Publisher Distribution Offer</span></div>
-          <h2>Offer distribution inventory</h2>
+          <div class="modal-step-bar"><button type="button" class="btn small" id="offer-back-type">← Back</button><span>Publisher Offer</span></div>
+          <h2>Publish distribution offer</h2>
           <div class="offer-form-row-2">
-            <label>Publisher / network name<input name="publisher_name" required maxlength="80" value="${esc(state.profile?.display_name || '')}" placeholder="e.g. Lagos Tech Community"></label>
-            <label>Distribution channel<select name="channel_type">${CHANNELS.map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
+            <label>Offer title<input name="title" required maxlength="120" placeholder="e.g. Newsletter + Telegram pin"></label>
+            <label>Channel<select name="channel_type">${CHANNELS.map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
           </div>
-          <label>Offer title<input name="title" required maxlength="120" placeholder="e.g. Telegram pinned post + newsletter mention"></label>
-          <label>Description & placement details<textarea name="description" required rows="2" placeholder="Describe audience, placement format, and reporting"></textarea></label>
+          <label>Description<textarea name="description" required rows="2" placeholder="Audience, placement format, and reporting"></textarea></label>
           <div class="offer-form-row-3">
-            <label>Pricing model<select name="pricing_model">${PUB_PRICING_MODELS.map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
             <label>Price<input name="price_amount" type="number" min="0" step="0.000001" value="50" required></label>
             <label>Asset<select name="asset"><option>cNGN</option><option>USDT</option><option>CELO</option></select></label>
+            <label>Pricing<select name="pricing_model">${PUB_PRICING_MODELS.map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></label>
           </div>
-          <div class="offer-form-row-3">
-            <label>Declared audience size<input name="audience_size_declared" type="number" min="0" value="5000"></label>
-            <label>Geography<input name="audience_geography" value="Global"></label>
-            <label>Delivery SLA<input name="delivery_sla" value="48 hours"></label>
-          </div>
-          <div class="offer-form-row-2">
-            <label>Audience category<input name="audience_category" value="Tech & Web3"></label>
-            <label>Optional agent<select name="agent_id"><option value="">Owner direct (no agent)</option>${agentOptions}</select></label>
-          </div>
-          <p class="form-hint">Declared audience sizes are labeled as self-declared until independently verified.</p>
+          <details class="wizard-advanced">
+            <summary>Audience, SLA &amp; agent (optional)</summary>
+            <div class="offer-form-row-2">
+              <label>Publisher / network<input name="publisher_name" required maxlength="80" value="${esc(state.profile?.display_name || 'Publisher')}" placeholder="e.g. Lagos Tech"></label>
+              <label>Audience category<input name="audience_category" value="Tech &amp; Web3"></label>
+            </div>
+            <div class="offer-form-row-3">
+              <label>Audience size<input name="audience_size_declared" type="number" min="0" value="5000"></label>
+              <label>Geography<input name="audience_geography" value="Global"></label>
+              <label>Delivery SLA<input name="delivery_sla" value="48 hours"></label>
+            </div>
+            <label>Agent<select name="agent_id"><option value="">Owner direct</option>${agentOptions}</select></label>
+          </details>
           <div id="offer-form-error" class="wizard-result error hidden"></div>
-          <div class="modal-actions"><button type="button" class="btn cancel">Cancel</button><button type="button" class="btn" id="pub-save-draft">Save draft</button><button type="submit" class="btn primary">Publish distribution offer</button></div>
+          <div class="modal-actions"><button type="button" class="btn cancel">Cancel</button><button type="button" class="btn" id="pub-save-draft">Save draft</button><button type="submit" class="btn primary">Publish</button></div>
         </form></div>`;
         bindShell();
         const form = r.querySelector('#pub-create-form'), errBox = r.querySelector('#offer-form-error');

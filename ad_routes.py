@@ -307,6 +307,8 @@ def handle_authed_ad_route(handler, db, user: dict, path: str, method: str, quer
         return True
 
     if path == "/api/advertiser/campaigns" and method == "POST":
+        if user.get("identity_status") != "verified":
+            raise api_error_cls(403, "Complete Self ID verification before creating an advertiser campaign")
         d = handler.body()
         prof = ensure_advertiser_profile(db, user, {"business_name": d.get("advertiser_name") or user.get("display_name")})
         cname = str(d.get("campaign_name", "")).strip()[:120]
@@ -352,9 +354,6 @@ def handle_authed_ad_route(handler, db, user: dict, path: str, method: str, quer
         projected_liability = str(int(reward_per_unit_atomic) * max_conv)
         if int(total_budget_atomic) < int(reward_per_unit_atomic):
             raise api_error_cls(400, "Total budget must cover at least one conversion reward")
-
-        if not save_draft and user.get("identity_status") != "verified":
-            raise api_error_cls(403, "Complete Self ID verification before publishing an advertiser campaign")
 
         status = "draft" if save_draft else "published"
         pay_ready = "ready" if handler.tracks.readiness().get("payments", {}).get("configured") else "authorization_unavailable"
@@ -691,6 +690,8 @@ def handle_authed_ad_route(handler, db, user: dict, path: str, method: str, quer
         return True
 
     if path == "/api/publisher/offers" and method == "POST":
+        if user.get("identity_status") != "verified":
+            raise api_error_cls(403, "Complete Self ID verification before creating a distribution offer")
         d = handler.body()
         prof = ensure_publisher_profile(db, user, {"publisher_name": d.get("publisher_name") or user.get("display_name")})
         title = str(d.get("title", "")).strip()[:120]
@@ -713,8 +714,6 @@ def handle_authed_ad_route(handler, db, user: dict, path: str, method: str, quer
             price_atomic = to_atomic(d.get("price_amount", 0), asset, allow_zero=(pmodel in ("quote_based", "custom_negotiated")))
         except ValueError as exc:
             raise api_error_cls(400, str(exc))
-        if not save_draft and user.get("identity_status") != "verified":
-            raise api_error_cls(403, "Complete Self ID verification before publishing a distribution offer")
         ts = now_ts()
         oid = new_uuid()
         status = "draft" if save_draft else "published"

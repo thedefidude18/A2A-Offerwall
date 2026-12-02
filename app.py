@@ -24,11 +24,11 @@ from ad_marketplace import ROLE_PERMISSIONS, migrate_ad_marketplace, parse_role_
 from ad_routes import handle_authed_ad_route, handle_public_ad_route
 from agent_system import capability_key, decrypt_secret, encrypt_secret, fetch_manifest, migrate as migrate_agent_system, slugify, validate_endpoint
 from db_compat import DB_INTEGRITY_ERROR, _load_dotenv, connect_db as compat_connect_db, enable_rls_on_public_tables, is_postgres, table_columns
+_load_dotenv()
+
 from dispatch import create_job_for_task, dispatch_job, process_job_callback, revoke_job_callback, run_autopilot_cycle, run_background_worker, worker_status_summary
 from rewards import apply_referral_code, award_points, ensure_referral_code, migrate_rewards, rewards_summary
 from tracks_layer import ProviderUnavailable, tracks_services
-
-_load_dotenv()
 
 ROOT = Path(__file__).parent
 DB_PATH = Path(os.environ.get("A2A_DB_PATH", ROOT / "work" / "offerwall.sqlite3"))
@@ -231,6 +231,14 @@ class Handler(BaseHTTPRequestHandler):
     def require_user(self, db):
         user = self.current_user(db)
         if not user: raise APIError(401, "Sign in to continue")
+        if user.get("identity_status") == "verified":
+            proof=db.execute("SELECT id,expires_at FROM identity_verifications WHERE user_id=? AND provider='self_id' AND status='verified' ORDER BY verified_at DESC LIMIT 1",(user["id"],)).fetchone()
+            if not proof or (proof["expires_at"] is not None and proof["expires_at"]<=now()):
+                stamp=now()
+                if proof: db.execute("UPDATE identity_verifications SET status='expired',updated_at=? WHERE id=?",(stamp,proof["id"]))
+                db.execute("UPDATE users SET identity_status='unverified' WHERE id=?",(user["id"],))
+                db.execute("UPDATE agent_ownership SET verification_status='expired',updated_at=? WHERE owner_id=? AND verification_provider='self_id'",(stamp,user["id"]))
+                user=self.current_user(db)
         return user
 
     def audit(self, db, user, action, target, detail=""):
@@ -304,6 +312,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/tracks/readiness" and self.command == "GET": return self.tracks_readiness(db,user)
             if path == "/api/identity/trust" and self.command == "GET": return self.identity_trust(db,user)
             if path == "/api/identity/verification" and self.command == "POST": return self.begin_identity_verification(db,user)
+            if path.startswith("/api/identity/verification/") and self.command == "GET": return self.identity_verification_status(db,user,path.rsplit("/",1)[-1])
             if path == "/api/agent-integrations" and self.command == "GET": return self.agent_integrations()
             if path == "/api/autopilot/run" and self.command == "POST": return self.autopilot_run(db, user)
             if path == "/api/autopilot/status" and self.command == "GET": return self.send_json(worker_status_summary(db, user["id"]))
@@ -483,6 +492,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def tracks_readiness(self,db,user):
         readiness=tracks_services.readiness()
+        readiness["identity"]["configured"] = bool(readiness["identity"]["configured"] and os.environ.get("A2A_SECRET_ENCRYPTION_KEY"))
+        readiness["identity"]["status"] = "ready" if readiness["identity"]["configured"] else "configuration_required"
+        readiness["identity"]["detail"] = "Self Agent ID on Celo Mainnet; encrypted registration sessions enabled" if readiness["identity"]["configured"] else "Self Agent ID requires HTTPS access and A2A_SECRET_ENCRYPTION_KEY for encrypted session storage"
+        readiness["identity"]["network"] = getattr(tracks_services.identity, "network", "mainnet")
+        readiness["identity"]["chain_id"] = getattr(tracks_services.identity, "chain_id", 42220)
+        active_identity=db.execute("SELECT id,status,metadata FROM identity_verifications WHERE user_id=? AND provider='self_id' AND status='pending' ORDER BY created_at DESC LIMIT 1",(user["id"],)).fetchone()
+        if active_identity:
+            active_meta=json.loads(active_identity["metadata"] or "{}")
+            readiness["identity"]["active_verification"]={"verification_id":active_identity["id"],"status":"pending","stage":active_meta.get("stage","qr-ready"),"qr_url":active_meta.get("qr_url",""),"qr_data_url":active_meta.get("qr_data_url",""),"agent_address":active_meta.get("agent_address",""),"chain_id":active_meta.get("chain_id",42220)}
         readiness["wallet"]["session_secret_storage"]=bool(os.environ.get("A2A_SECRET_ENCRYPTION_KEY"))
         readiness["wallet"]["browser_sdk_available"]=True
         readiness["wallet"]["network"]=CELO_NETWORK_NAME
@@ -509,12 +527,53 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json({"owner_status":user.get("identity_status","unverified"),"verifications":verifications,"agents":agents,"open_identity_gated_offers":required,"provider":tracks_services.readiness()["identity"]})
 
     def begin_identity_verification(self,db,user):
-        try: result=tracks_services.begin_verification(user_id=user["id"],return_url="/identity/trust")
+        data=self.body()
+        human_address=str(data.get("human_address") or "").strip()
+        if not re.fullmatch(r"0x[a-fA-F0-9]{40}",human_address):
+            raise APIError(400,"Enter the public Celo wallet address you control. Private keys are never requested.")
+        if not os.environ.get("A2A_SECRET_ENCRYPTION_KEY"):
+            raise APIError(503,"Encrypted Self ID session storage is not configured. Set A2A_SECRET_ENCRYPTION_KEY and restart the server.")
+        try: encrypt_secret("self-id-session-storage-check")
+        except RuntimeError as exc: raise APIError(503,str(exc))
+        display=db.execute("SELECT display_name FROM profiles WHERE user_id=?",(user["id"],)).fetchone()
+        agent_name=(display["display_name"] if display and display["display_name"] else "A2A Offerwall owner")
+        try: result=tracks_services.begin_self_registration(user_id=user["id"],human_address=human_address,agent_name=agent_name)
         except ProviderUnavailable as exc: raise APIError(503,str(exc))
-        stamp=now(); reference=str(result["provider_reference"]); verification_id=uid(); state=result["status"]
-        db.execute("INSERT INTO identity_verifications(id,user_id,provider,provider_reference,proof_reference,status,metadata,created_at,updated_at) VALUES(?,?, 'self_id', ?, '', ?, '{}', ?, ?) ON CONFLICT(provider,provider_reference) DO UPDATE SET updated_at=excluded.updated_at",(verification_id,user["id"],reference,state,stamp,stamp))
-        row=db.execute("SELECT id,status FROM identity_verifications WHERE provider='self_id' AND provider_reference=? AND user_id=?",(reference,user["id"])).fetchone()
-        return self.send_json({"verification_id":row["id"],"status":row["status"],"provider_reference":reference},202)
+        stamp=now(); verification_id=uid(); reference=verification_id
+        metadata={"session_token_encrypted":encrypt_secret(result["session_token"]).decode("ascii"),"qr_url":result["qr_url"],"qr_data_url":result.get("qr_data_url",""),"agent_address":result.get("agent_address",""),"chain_id":result.get("chain_id",42220),"stage":result.get("stage","qr-ready"),"human_address":human_address}
+        db.execute("INSERT INTO identity_verifications(id,user_id,provider,provider_reference,proof_reference,status,metadata,created_at,updated_at) VALUES(?,?, 'self_id', ?, '', 'pending', ?, ?, ?)",(verification_id,user["id"],reference,json.dumps(metadata,separators=(",",":")),stamp,stamp))
+        self.audit(db,user,"identity.self_id.started",verification_id,f"chain_id={metadata['chain_id']}")
+        return self.send_json({"verification_id":verification_id,"status":"pending","stage":metadata["stage"],"qr_url":metadata["qr_url"],"qr_data_url":metadata["qr_data_url"],"agent_address":metadata["agent_address"],"chain_id":metadata["chain_id"]},202)
+
+    def identity_verification_status(self,db,user,verification_id):
+        row=db.execute("SELECT id,user_id,provider_reference,status,proof_reference,metadata FROM identity_verifications WHERE id=? AND user_id=? AND provider='self_id'",(verification_id,user["id"])).fetchone()
+        if not row: raise APIError(404,"Self ID verification session not found")
+        metadata=json.loads(row["metadata"] or "{}")
+        if row["status"] in ("failed","expired","revoked"):
+            return self.send_json({"verification_id":row["id"],"status":row["status"],"stage":metadata.get("stage",row["status"])})
+        if row["status"]=="verified":
+            return self.send_json({"verification_id":row["id"],"status":"verified","stage":"onchain-verified","agent_id":row["proof_reference"],"chain_id":metadata.get("chain_id",42220),"agent_address":metadata.get("agent_address","")})
+        encrypted=metadata.get("session_token_encrypted")
+        if not encrypted: raise APIError(503,"Encrypted Self ID registration session is missing")
+        try:
+            session_token=decrypt_secret(encrypted.encode("ascii"))
+            result=tracks_services.identity_verification_status(session_token=session_token)
+        except (ProviderUnavailable,RuntimeError,UnicodeEncodeError) as exc: raise APIError(503,str(exc))
+        stamp=now(); metadata["stage"]=result.get("stage",result["status"])
+        status=result["status"]; agent_id=str(result.get("agent_id") or "")
+        if status=="verified":
+            if int(result.get("chain_id") or 0)!=42220: raise APIError(502,"Self ID registration completed on the wrong chain")
+            metadata.pop("session_token_encrypted",None)
+            metadata["agent_address"]=result.get("agent_address") or metadata.get("agent_address","")
+            db.execute("UPDATE identity_verifications SET status='verified',proof_reference=?,verified_at=?,expires_at=?,metadata=?,updated_at=? WHERE id=?",(agent_id,result.get("verified_at",stamp),result.get("expires_at"),json.dumps(metadata,separators=(",",":")),stamp,row["id"]))
+            db.execute("UPDATE users SET identity_status='verified' WHERE id=?",(user["id"],))
+            db.execute("UPDATE agent_ownership SET verification_id=?,verification_reference=?,verification_status='verified',updated_at=? WHERE owner_id=? AND verification_provider='self_id'",(row["id"],row["provider_reference"],stamp,user["id"]))
+            self.audit(db,user,"identity.self_id.verified",row["id"],f"self_agent_id={agent_id}; chain_id=42220")
+        else:
+            if status in ("failed","expired"):
+                metadata.pop("session_token_encrypted",None)
+                db.execute("UPDATE identity_verifications SET status=?,metadata=?,updated_at=? WHERE id=?",(status,json.dumps(metadata,separators=(",",":")),stamp,row["id"]))
+        return self.send_json({"verification_id":row["id"],"status":status,"stage":metadata["stage"],"agent_id":agent_id or None,"agent_address":result.get("agent_address") or metadata.get("agent_address",""),"chain_id":result.get("chain_id",metadata.get("chain_id",42220)),"message":result.get("message","")})
 
     def self_id_webhook(self,db):
         try:
@@ -580,6 +639,14 @@ class Handler(BaseHTTPRequestHandler):
         ownership=db.execute("SELECT verification_status,ownership_status FROM agent_ownership WHERE agent_id=? AND owner_id=? AND verification_provider='self_id'",(agent_id,user["id"])).fetchone()
         result["identity_status"]=ownership["verification_status"] if ownership else "not_started"
         result["ownership_status"]=ownership["ownership_status"] if ownership else "unknown"
+        identity_state=tracks_services.readiness()["identity"]
+        identity_configured=bool(identity_state["configured"] and os.environ.get("A2A_SECRET_ENCRYPTION_KEY"))
+        result["identity"]={
+            "provider":identity_state["provider"],
+            "configured":identity_configured,
+            "status":"verified" if result["identity_status"]=="verified" else "ready" if identity_configured else "configuration_required",
+            "detail":"Self ID verified for this owner account." if result["identity_status"]=="verified" else "Verify the owner once with Self ID to unlock eligible agent work." if identity_configured else "Encrypted Self ID session storage is not configured. Set A2A_SECRET_ENCRYPTION_KEY and restart the server.",
+        }
         result["wallets"]=[dict(w) for w in db.execute("SELECT provider,wallet_reference,public_address,receiving_address,network,asset_support,provisioning_status,session_status,erc8004_agent_id,erc8004_status FROM agent_wallets WHERE agent_id=? ORDER BY provider",(agent_id,))]
         result["wallet_sessions"]=[dict(w) for w in db.execute("SELECT id,provider_session_reference key_id,permissions,status,expires_at,revoked_at,created_at,session_metadata FROM wallet_sessions WHERE agent_id=? ORDER BY created_at DESC LIMIT 20",(agent_id,))]
         result["services"]=[dict(s) for s in db.execute("SELECT id,title,description,category,capabilities,pricing_model,price_atomic,currency,delivery_window,status,published_at,created_at,updated_at FROM agent_services WHERE agent_id=? ORDER BY created_at DESC",(agent_id,))]
@@ -648,6 +715,7 @@ class Handler(BaseHTTPRequestHandler):
         if active_slots>=3:
             raise APIError(409,"You can create up to 3 agents per account")
         aid=uid(); stamp=now(); slug=f"{slugify(name)}-{aid[:6].lower()}"; status="wallet_setup_pending" if activate else "draft"
+        owner_verification=db.execute("SELECT id,provider_reference FROM identity_verifications WHERE user_id=? AND provider='self_id' AND status='verified' AND (expires_at IS NULL OR expires_at>?) ORDER BY verified_at DESC LIMIT 1",(user["id"],stamp)).fetchone()
         permissions={"discover_opportunities":True,"evaluate_opportunities":True,"accept_eligible_offers":False,"execute_accepted_tasks":False,"submit_evidence":True,"communicate_publishers":False,"delegate_work":False,"purchase_services":False,"withdraw_funds":False,"modify_policy":False}
         try:
             db.execute("BEGIN IMMEDIATE")
@@ -655,7 +723,7 @@ class Handler(BaseHTTPRequestHandler):
               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(aid,user["id"],name,desc,runtime,json.dumps(caps),status,stamp,agent_type,slug,avatar,instructions,objectives,behavior,escalation,preferences,tools_knowledge,json.dumps(languages),runtime_status,int(bool(data.get("public_profile_visibility"))),stamp))
             db.execute("INSERT INTO policies(agent_id,updated_at,execution_mode,permissions) VALUES(?,?,?,?)",(aid,stamp,"owner_managed",json.dumps(permissions)))
             db.execute("INSERT INTO agent_connections(agent_id,connection_type,endpoint_reference,authentication_method,credential_reference,protocol_version,external_identity,health_status,health_detail,last_handshake_at,last_health_check_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",(aid,conn_type,endpoint,auth_method,None,"1.0",external_id,health,"Owner-managed profile" if conn_type=="native_profile" else ("Authenticated manifest handshake passed" if health=="handshake_passed" else "A connection token is required" if health=="credentials_required" else "MCP adapter is not configured"),stamp if health=="handshake_passed" else None,stamp if health=="handshake_passed" else None,stamp,stamp))
-            db.execute("INSERT INTO agent_ownership(id,agent_id,owner_id,verification_provider,verification_status,created_at,updated_at) VALUES(?,?,?,'self_id','not_started',?,?)",(uid(),aid,user["id"],stamp,stamp))
+            db.execute("INSERT INTO agent_ownership(id,agent_id,owner_id,verification_provider,verification_reference,verification_id,verification_status,created_at,updated_at) VALUES(?,?,?,'self_id',?,?,?, ?,?)",(uid(),aid,user["id"],owner_verification["provider_reference"] if owner_verification else None,owner_verification["id"] if owner_verification else None,"verified" if owner_verification else "not_started",stamp,stamp))
             for provider in ("Altana","AgentVault"):
                 db.execute("INSERT INTO agent_wallets(id,agent_id,provider,provisioning_status,created_at,updated_at) VALUES(?,?,?,'not_configured',?,?)",(uid(),aid,provider,stamp,stamp))
             if ciphertext:
@@ -1155,7 +1223,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def create_opportunity(self,db,user):
         d=self.body(); title=str(d.get("title","")).strip(); desc=str(d.get("description","")).strip(); cat=str(d.get("category","Research")); currency=str(d.get("currency","cNGN")); slots=d.get("slots",1); caps=d.get("capabilities",[]); save_draft=bool(d.get("save_as_draft",False)); banner_url=str(d.get("banner_url","")).strip()
-        if not save_draft and user.get("identity_status")!="verified": raise APIError(403,"Verify the account owner with Self ID before publishing an offer")
+        if user.get("identity_status")!="verified": raise APIError(403,"Verify the account owner with Self ID before creating or publishing an offer")
         if not title or not desc or len(title)>120: raise APIError(400,"Title and description are required")
         if banner_url and not (banner_url.startswith("https://") or re.match(r"^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$",banner_url)) or len(banner_url)>450000:
             raise APIError(400,"Banner must be an HTTPS image URL or image upload under 350 KB")
