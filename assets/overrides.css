@@ -3361,16 +3361,18 @@
     flex-wrap: wrap
 }
 
-.self-id-modal { text-align: center; }
-.self-id-modal-note { color:#717891; font-size:13px; line-height:1.4; margin:10px 0 0; }
+.self-id-modal { width:min(360px,92vw); max-width:360px; padding:20px; text-align:center; }
+.self-id-modal h2 { margin:0 0 4px; font-size:18px; }
+.self-id-modal p { margin:0; font-size:13px; }
+.self-id-modal-note { color:#717891; font-size:12.5px; line-height:1.4; margin:8px 0 0; }
 .self-id-spinner { display:inline-block; width:15px; height:15px; flex:0 0 15px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:self-id-spin .7s linear infinite; }
 .modal [aria-busy="true"] { display:inline-flex; align-items:center; justify-content:center; gap:9px; }
 @keyframes self-id-spin { to { transform:rotate(360deg); } }
-.self-id-status { display:flex; align-items:center; justify-content:center; gap:10px; flex-wrap:wrap; margin:16px 0; color:#69718d; font-size:13px; }
-.self-id-qr-wrap { display:grid; place-items:center; margin:16px auto; padding:12px; width:max-content; max-width:100%; background:#fff; border:1px solid #e5e7f2; border-radius:14px; }
-.self-id-qr { display:block; width:min(220px,60vw); height:auto; image-rendering:pixelated; }
-.self-id-open { display:inline-flex; justify-content:center; text-decoration:none; margin:4px auto 8px; }
-.self-id-session-note { color:#717891; font-size:12px; line-height:1.5; }
+.self-id-status { display:flex; align-items:center; justify-content:center; gap:8px; flex-wrap:wrap; margin:10px 0; color:#69718d; font-size:12px; }
+.self-id-qr-wrap { display:grid; place-items:center; margin:10px auto; padding:8px; width:max-content; max-width:100%; background:#fff; border:1px solid #e5e7f2; border-radius:12px; }
+.self-id-qr { display:block; width:min(168px,50vw); height:auto; image-rendering:pixelated; }
+.self-id-open { display:inline-flex; justify-content:center; text-decoration:none; margin:4px auto; }
+.self-id-session-note { color:#717891; font-size:12px; line-height:1.45; }
 .self-id-card-copy { color:#717891; font-size:12px; line-height:1.5; margin:10px 0; }
-.self-id-modal .modal-actions { margin-top:16px; }
-@media(max-width:650px) { .self-id-modal { text-align:left; } .self-id-status { justify-content:flex-start; } .self-id-qr-wrap { margin:14px auto; } .self-id-open { width:100%; } }
+.self-id-modal .modal-actions { margin-top:12px; justify-content:center; }
+@media(max-width:650px) { .self-id-modal { text-align:center; padding:18px; } .self-id-open { width:100%; } }

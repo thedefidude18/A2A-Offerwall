@@ -514,10 +514,11 @@ class Handler(BaseHTTPRequestHandler):
         readiness["identity"]["verifications"]=[dict(row) for row in db.execute("SELECT provider,status,verified_at,expires_at FROM identity_verifications WHERE user_id=? ORDER BY created_at DESC LIMIT 10",(user["id"],))]
         readiness["agents"]=[]
         for row in db.execute("SELECT id,name,status FROM agents WHERE owner_id=? ORDER BY created_at DESC",(user["id"],)):
-            wallet=db.execute("SELECT provisioning_status,network,public_address,session_status FROM agent_wallets WHERE agent_id=? AND provider='Altana'",(row["id"],)).fetchone()
+            wallet=db.execute("SELECT provisioning_status,network,public_address,session_status,erc8004_status,erc8004_agent_id FROM agent_wallets WHERE agent_id=? AND provider='Altana'",(row["id"],)).fetchone()
+            av=db.execute("SELECT provisioning_status,network,public_address,session_status FROM agent_wallets WHERE agent_id=? AND provider='AgentVault'",(row["id"],)).fetchone()
             policy=db.execute("SELECT policy_status,version,daily_limit_cents,max_per_task_cents,spending_asset,spending_network,approved_vendors,approval_threshold_cents FROM policies WHERE agent_id=?",(row["id"],)).fetchone()
             payments=[dict(p) for p in db.execute("SELECT vendor,amount_atomic,asset,network,status,created_at FROM agent_payments WHERE agent_id=? ORDER BY created_at DESC LIMIT 5",(row["id"],))]
-            readiness["agents"].append({"id":row["id"],"name":row["name"],"agent_status":row["status"],"wallet":dict(wallet) if wallet else None,"spending_policy":dict(policy) if policy else None,"recent_payments":payments})
+            readiness["agents"].append({"id":row["id"],"name":row["name"],"agent_status":row["status"],"wallet":dict(wallet) if wallet else None,"agentvault":dict(av) if av else None,"spending_policy":dict(policy) if policy else None,"recent_payments":payments})
         return self.send_json(readiness)
 
     def identity_trust(self,db,user):
