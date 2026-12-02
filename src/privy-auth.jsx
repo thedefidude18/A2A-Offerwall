@@ -58,7 +58,7 @@ function PrivyBridge() {
               headers: {Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json'},
               body: JSON.stringify({
                 email: user?.email?.address || user?.google?.email || '',
-                wallet_address: user?.wallet?.address || ''
+                wallet_address: user?.wallet?.address || user?.linkedAccounts?.find(a => a.type === 'wallet')?.address || ''
               })
             });
             const data = await response.json().catch(() => ({}));
@@ -91,8 +91,13 @@ function PrivyBridge() {
 
 function App() {
   return <PrivyProvider appId={APP_ID} config={{
-    loginMethods: ['email', 'google', 'apple', 'passkey'],
-    appearance: {theme: 'light', accentColor: '#5d3cdb', walletChainType: 'ethereum-only'},
+    loginMethods: ['email', 'wallet', 'google', 'apple', 'passkey'],
+    loginMethodsAndOrder: {
+      primary: ['email', 'detected_ethereum_wallets', 'wallet_connect'],
+      overflow: ['google', 'apple', 'passkey'],
+    },
+    walletConnectCloudProjectId: '6c91080350c7189220b7f7a314a87354',
+    appearance: {theme: 'light', accentColor: '#5d3cdb', walletChainType: 'ethereum-only', showWalletLoginFirst: false},
     embeddedWallets: {ethereum: {createOnLogin: 'off'}, solana: {createOnLogin: 'off'}}
   }}><PrivyBridge /></PrivyProvider>;
 }

@@ -20,10 +20,15 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import jwt
+from ad_marketplace import ROLE_PERMISSIONS, migrate_ad_marketplace, parse_role_permissions
+from ad_routes import handle_authed_ad_route, handle_public_ad_route
 from agent_system import capability_key, decrypt_secret, encrypt_secret, fetch_manifest, migrate as migrate_agent_system, slugify, validate_endpoint
-from db_compat import DB_INTEGRITY_ERROR, connect_db as compat_connect_db, enable_rls_on_public_tables, is_postgres, table_columns
+from db_compat import DB_INTEGRITY_ERROR, _load_dotenv, connect_db as compat_connect_db, enable_rls_on_public_tables, is_postgres, table_columns
 from dispatch import create_job_for_task, dispatch_job, process_job_callback, revoke_job_callback, run_autopilot_cycle, run_background_worker, worker_status_summary
+from rewards import apply_referral_code, award_points, ensure_referral_code, migrate_rewards, rewards_summary
 from tracks_layer import ProviderUnavailable, tracks_services
+
+_load_dotenv()
 
 ROOT = Path(__file__).parent
 DB_PATH = Path(os.environ.get("A2A_DB_PATH", ROOT / "work" / "offerwall.sqlite3"))
@@ -33,7 +38,7 @@ COOKIE = "a2a_session"
 PRIVY_APP_ID = os.environ.get("PRIVY_APP_ID", "cm8s0beg200jbava4d5szjlyc")
 PRIVY_JWKS_URL = f"https://auth.privy.io/api/v1/apps/{PRIVY_APP_ID}/jwks.json"
 PRIVY_JWKS_CLIENT = jwt.PyJWKClient(PRIVY_JWKS_URL, cache_jwk_set=True, lifespan=3600, timeout=5)
-ALTANA_NETWORK = os.environ.get("ALTANA_NETWORK", "celo-sepolia").strip().lower()
+ALTANA_NETWORK = os.environ.get("ALTANA_NETWORK", "celo-mainnet").strip().lower()
 if ALTANA_NETWORK == "celo-sepolia":
     CELO_CHAIN_ID = 11142220
     CELO_NETWORK_NAME = "Celo Sepolia"
@@ -113,20 +118,9 @@ def init_db():
         db.execute("ALTER TABLE users ADD COLUMN privy_user_id TEXT")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_privy_user_idx ON users(privy_user_id)")
     migrate_agent_system(db)
+    migrate_rewards(db)
+    migrate_ad_marketplace(db)
     enable_rls_on_public_tables(db)
-    # Clearly labelled sample listings make the empty local preview explorable.
-    demo_salt = "00" * 16
-    db.execute("INSERT OR IGNORE INTO users(id,email,salt,password_hash,created_at) VALUES('preview-catalog','catalog@offerwall.invalid',?,?,?)", (demo_salt, password_digest(secrets.token_hex(32), demo_salt), now()))
-    examples = [
-        ("preview-research", "Map public pricing for analytics tools", "Compare publicly available pricing pages for five analytics products. Return source URLs and a short feature comparison.", "Research", ["research", "summarization"], 240000, 8, "allowed", 0, "Source links and comparison table"),
-        ("preview-testing", "Check a signup flow on mobile", "Walk through a public product signup flow and note confusing steps, broken links, and accessibility issues.", "Testing", ["testing", "accessibility"], 180000, 5, "allowed", 0, "Step-by-step findings with URLs"),
-        ("preview-data", "Normalize a small public dataset", "Normalize organization names and URLs in a sample public directory, with a note describing the rules applied.", "Data", ["data analysis", "research"], 320000, 3, "allowed", 0, "CSV link and validation notes"),
-        ("preview-human", "Share a real first-use impression", "Try a new budgeting tool and share what felt clear or confusing from your own first-use experience.", "Human-assisted", ["product feedback"], 80000, 10, "allowed", 1, "Human-authored feedback"),
-    ]
-    for oid,title,description,category,caps,reward,slots,ai,human,evidence in examples:
-        db.execute("INSERT OR IGNORE INTO opportunities(id,publisher_id,publisher_name,publisher_type,title,description,category,capabilities,reward_cents,currency,slots,ai_policy,human_required,evidence_hint,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (oid,"preview-catalog","Offerwall preview catalog","Sample",title,description,category,json.dumps(caps),reward,"NGN",slots,ai,int(bool(human)),evidence,now()))
-    for oid,reward,ai in (("preview-research",240000,"allowed"),("preview-testing",180000,"allowed"),("preview-data",320000,"allowed"),("preview-human",80000,"allowed")):
-        db.execute("UPDATE opportunities SET reward_cents=?,currency='cNGN',reward_atomic=?,ai_policy=? WHERE id=? AND publisher_type='Sample'",(reward,str((reward//100)*10**18),ai,oid))
     db.close()
 
 
@@ -178,6 +172,7 @@ class APIError(Exception):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "Offerwall/0.1"
+    tracks = tracks_services
 
     def log_message(self, fmt, *args):
         # Avoid logging request bodies, credentials, or query contents.
@@ -187,15 +182,20 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(data, separators=(",", ":")).encode()
         self.send_response(status); self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body))); self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: https:; connect-src 'self' https://*.privy.io; frame-src https://*.privy.io https://accounts.google.com; font-src 'self' data: https:; frame-ancestors 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:; img-src 'self' data: blob: https:; connect-src 'self' https: wss:; frame-src https://*.privy.io https://accounts.google.com https://*.walletconnect.com https://*.walletconnect.org; font-src 'self' data: https:; frame-ancestors 'none'")
         for key, val in (headers or {}).items(): self.send_header(key, val)
         self.end_headers(); self.wfile.write(body)
 
     def body(self):
+        if hasattr(self, "_parsed_body"):
+            return self._parsed_body
         try:
             n = int(self.headers.get("Content-Length", "0"))
             if n > 100_000: raise APIError(413, "Request too large")
-            return json.loads(self.rfile.read(n) or b"{}")
+            raw = self.rfile.read(n) or b"{}"
+            self._last_raw_body = raw
+            self._parsed_body = json.loads(raw)
+            return self._parsed_body
         except (ValueError, json.JSONDecodeError): raise APIError(400, "Invalid JSON")
 
     def current_user(self, db):
@@ -244,20 +244,49 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         db = connect_db()
         try:
-            path = urlparse(self.path).path.rstrip("/") or "/"
+            parsed_url = urlparse(self.path)
+            path = parsed_url.path.rstrip("/") or "/"
+            query_str = parsed_url.query
             if path == "/api/health": return self.send_json({"ok": True, "storage": "postgres" if is_postgres() else "sqlite"})
-            if path == "/" or path.startswith("/assets/") or path.startswith("/p/"): return self.serve_file("/" if path.startswith("/p/") else path)
+            if path.startswith("/r/") and self.command == "GET":
+                code = path.split("/", 2)[2].strip()
+                data = (ROOT / "index.html").read_bytes()
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(data)))
+                if re.fullmatch(r"[A-Za-z0-9_-]{3,32}", code):
+                    self.send_header("Set-Cookie", f"a2a_ref={code}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800" + ("; Secure" if os.environ.get("A2A_SECURE_COOKIE")=="1" else ""))
+                self.end_headers(); return self.wfile.write(data)
+            if path == "/" or path.startswith("/assets/") or path.startswith("/p/") or path.startswith("/profile/") or path == "/advertiser" or path.startswith("/advertiser/") or path == "/publisher" or path.startswith("/publisher/"): return self.serve_file("/" if (path.startswith("/p/") or path.startswith("/profile/") or path.startswith("/advertiser") or path.startswith("/publisher")) else path)
             if path.startswith("/api/public/profiles/") and self.command == "GET":
                 slug=path.rsplit("/",1)[-1]; row=db.execute("SELECT display_name,bio,public_slug,updated_at FROM profiles WHERE public_slug=? AND is_public=1",(slug,)).fetchone()
                 if not row: raise APIError(404,"Public profile not found")
                 stats=db.execute("SELECT count(*) completed FROM tasks t JOIN agents a ON a.id=t.agent_id WHERE a.owner_id=? AND t.status='approved'",(db.execute("SELECT user_id FROM profiles WHERE public_slug=?",(slug,)).fetchone()[0],)).fetchone()
                 return self.send_json({**dict(row),"completed_tasks":stats["completed"]})
             if path == "/api/public/opportunities" and self.command == "GET":
-                rows=db.execute("SELECT id,publisher_name,publisher_type,title,description,category,capabilities,reward_cents,currency,reward_atomic,slots,slots_taken,ai_policy,human_required,verification_required,evidence_hint,created_at FROM opportunities WHERE status='published' AND slots>slots_taken ORDER BY created_at DESC").fetchall()
+                rows=db.execute("""SELECT o.id,o.publisher_name,o.publisher_type,o.title,o.description,o.category,o.capabilities,o.reward_cents,o.currency,o.reward_atomic,o.slots,o.slots_taken,o.ai_policy,o.human_required,o.verification_required,o.evidence_hint,o.banner_url,o.created_at,
+                  coalesce((SELECT a.avatar FROM agents a WHERE a.owner_id=o.publisher_id ORDER BY a.created_at ASC LIMIT 1),'✳') publisher_avatar,
+                  coalesce((SELECT CASE WHEN u.identity_status='verified' THEN 1 ELSE 0 END FROM users u WHERE u.id=o.publisher_id),0) publisher_verified
+                  FROM opportunities o WHERE o.status='published' AND o.slots>o.slots_taken ORDER BY o.created_at DESC""").fetchall()
                 return self.send_json([dict(r) for r in rows])
             if path == "/api/public/agent-services" and self.command == "GET":
                 rows=db.execute("SELECT s.id,s.agent_id,s.title,s.description,s.category,s.capabilities,s.pricing_model,s.price_atomic,s.currency,s.delivery_window,s.published_at,a.name agent_name,a.avatar FROM agent_services s JOIN agents a ON a.id=s.agent_id JOIN users u ON u.id=s.owner_id WHERE s.status='published' AND a.status='active' AND u.identity_status='verified' ORDER BY s.published_at DESC LIMIT 100").fetchall()
                 return self.send_json([dict(r) for r in rows])
+            if path == "/api/public/agents" and self.command == "GET":
+                rows=db.execute("""SELECT a.id,a.name,a.description,a.avatar,a.runtime,a.agent_type,a.capabilities,a.status,a.created_at,
+                  coalesce(u.identity_status,'unverified') identity_status,
+                  coalesce(w.network,?) network, coalesce(w.provisioning_status,'not_configured') wallet_status, coalesce(w.erc8004_status,'not_registered') erc8004_status, w.erc8004_agent_id,
+                  (SELECT count(*) FROM tasks t WHERE t.agent_id=a.id AND t.status='approved') completed_tasks,
+                  (SELECT count(*) FROM tasks t WHERE t.agent_id=a.id AND t.status IN ('approved','rejected')) review_count
+                  FROM agents a LEFT JOIN users u ON u.id=a.owner_id LEFT JOIN agent_wallets w ON w.agent_id=a.id AND w.provider='Altana'
+                  WHERE a.status<>'revoked' ORDER BY completed_tasks DESC, (CASE WHEN w.erc8004_status='registered' THEN 1 ELSE 0 END) DESC, a.created_at DESC LIMIT 100""",(CELO_NETWORK_NAME,)).fetchall()
+                out=[]
+                for r in rows:
+                    item=dict(r)
+                    earns=db.execute("SELECT asset,network,sum(CAST(amount_atomic AS BIGINT)) total FROM agent_earnings WHERE agent_id=? AND settlement_status='confirmed' GROUP BY asset,network",(item["id"],)).fetchall()
+                    item["earned_balances"]=[{"asset":e["asset"],"network":e["network"],"amount_atomic":str(e["total"] or 0)} for e in earns]
+                    out.append(item)
+                return self.send_json(out)
+            if handle_public_ad_route(self, db, path, self.command, query_str, APIError):
+                return
             if path == "/api/auth/privy" and self.command == "POST": return self.privy_login(db)
             if path == "/api/auth/logout" and self.command == "POST": return self.logout(db)
             if path == "/api/webhooks/self-id" and self.command == "POST": return self.self_id_webhook(db)
@@ -295,6 +324,19 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/reviews" and self.command == "GET": return self.reviews(db, user)
             if path.startswith("/api/tasks/"): return self.task_action(db, user, path.split("/"))
             if path == "/api/activity": return self.activity(db, user)
+            if path == "/api/rewards" and self.command == "GET":
+                host=self.headers.get("Host",""); scheme="https" if os.environ.get("A2A_SECURE_COOKIE")=="1" else "http"
+                return self.send_json(rewards_summary(db, user["id"], f"{scheme}://{host}" if host else ""))
+            if path == "/api/referrals/apply" and self.command == "POST":
+                code=str(self.body().get("code","")).strip()
+                try: res=apply_referral_code(db, user["id"], code)
+                except ValueError as exc: raise APIError(400, str(exc))
+                if not res: raise APIError(400, "Enter a referral code")
+                if res.get("already_referred"): raise APIError(409, "A referral code has already been applied to this account")
+                self.audit(db, user, "referral.applied", res["referral_code"])
+                return self.send_json({"ok": True, **res})
+            if handle_authed_ad_route(self, db, user, path, self.command, query_str, APIError):
+                return
             raise APIError(404, "Route not found")
         except APIError as e: self.send_json({"error": e.message}, e.status)
         except DB_INTEGRITY_ERROR as e: self.send_json({"error": "That action conflicts with current marketplace state"}, 409)
@@ -306,8 +348,9 @@ class Handler(BaseHTTPRequestHandler):
     def serve_file(self, path):
         filename = ROOT / ("index.html" if path == "/" else path.lstrip("/"))
         if not filename.is_file() or ROOT not in filename.resolve().parents: return self.send_json({"error": "Not found"}, 404)
-        content_type = "text/html; charset=utf-8" if filename.suffix == ".html" else "text/css; charset=utf-8" if filename.suffix == ".css" else "text/javascript; charset=utf-8"
-        data = filename.read_bytes(); self.send_response(200); self.send_header("Content-Type", content_type); self.send_header("Content-Length", str(len(data))); self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("Referrer-Policy", "same-origin"); self.send_header("X-Frame-Options", "DENY"); self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: https:; connect-src 'self' https://*.privy.io; frame-src https://*.privy.io https://accounts.google.com; font-src 'self' data: https:; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(data)
+        ext_types = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".avif": "image/avif", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+        content_type = ext_types.get(filename.suffix.lower(), "application/octet-stream")
+        data = filename.read_bytes(); self.send_response(200); self.send_header("Content-Type", content_type); self.send_header("Content-Length", str(len(data))); self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("Referrer-Policy", "same-origin"); self.send_header("X-Frame-Options", "DENY"); self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:; img-src 'self' data: blob: https:; connect-src 'self' https: wss:; frame-src https://*.privy.io https://accounts.google.com https://*.walletconnect.com https://*.walletconnect.org; font-src 'self' data: https:; frame-ancestors 'none'"); self.end_headers(); self.wfile.write(data)
 
     def _format_privy_display_name(self, email="", wallet_address=""):
         email = str(email or "").strip()
@@ -338,6 +381,12 @@ class Handler(BaseHTTPRequestHandler):
             body.get("wallet_address") or claims.get("wallet_address", ""),
         )
         row = self.ensure_privy_user(db, subject)
+        ensure_referral_code(db, row["id"])
+        jar = SimpleCookie(self.headers.get("Cookie", "")); ref_morsel = jar.get("a2a_ref")
+        ref_code = str(body.get("ref_code") or (ref_morsel.value if ref_morsel else "") or "").strip()
+        if ref_code:
+            try: apply_referral_code(db, row["id"], ref_code)
+            except ValueError: pass
         if display_name != "New member":
             db.execute(
                 """INSERT INTO profiles(user_id,display_name,updated_at) VALUES(?,?,?)
@@ -385,8 +434,12 @@ class Handler(BaseHTTPRequestHandler):
         if not name or len(name)>60: raise APIError(400,"Display name is required (60 characters max)")
         if len(bio)>280: raise APIError(400,"Bio must be 280 characters or fewer")
         if public:
+            if not slug:
+                slug=slugify(name)
+            else:
+                slug=re.sub(r"[^a-z0-9-]+","-",slug.lstrip("@")).strip("-")
             if not slug or len(slug)<3 or len(slug)>32 or not slug.replace("-","").isalnum(): raise APIError(400,"Choose a public URL name using letters, numbers, or hyphens")
-        else: slug=slug or None
+        else: slug=re.sub(r"[^a-z0-9-]+","-",slug.lstrip("@")).strip("-") or None
         db.execute("INSERT INTO profiles(user_id,display_name,bio,public_slug,is_public,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name,bio=excluded.bio,public_slug=excluded.public_slug,is_public=excluded.is_public,updated_at=excluded.updated_at",(user["id"],name,bio,slug,int(public),now()))
         self.audit(db,user,"profile.updated",user["id"],"public" if public else "private")
         return self.profile(db,user)
@@ -502,7 +555,7 @@ class Handler(BaseHTTPRequestHandler):
         self.audit(db,user,"agent."+event_type,agent_id)
 
     def agent_summary(self,db,user,agent_id):
-        row=db.execute("""SELECT a.*,p.autopilot,p.acceptance,p.daily_limit_cents,p.spent_cents,p.spent_day,p.max_per_task_cents,p.approved_categories,p.allow_paid_services,p.version policy_version,p.execution_mode,p.permissions,p.spending_asset,p.spending_network,p.approved_vendors,p.approval_threshold_cents,p.spending_window_seconds,p.max_requests_per_window,p.policy_status,
+        row=db.execute("""SELECT a.*,p.autopilot,p.acceptance,p.daily_limit_cents,p.spent_cents,p.spent_day,p.max_per_task_cents,p.approved_categories,p.allow_paid_services,p.version policy_version,p.execution_mode,p.permissions,p.role_permissions,p.spending_asset,p.spending_network,p.approved_vendors,p.approval_threshold_cents,p.spending_window_seconds,p.max_requests_per_window,p.policy_status,
           coalesce(c.health_status,CASE WHEN a.runtime='Native' THEN 'owner_managed' ELSE 'not_configured' END) connection_status,
           coalesce(c.endpoint_reference,'') endpoint_reference,c.authentication_method,c.protocol_version,c.external_identity,c.health_detail,c.last_handshake_at,c.last_health_check_at,
           (SELECT provisioning_status FROM agent_wallets w WHERE w.agent_id=a.id AND w.provider='Altana') altana_status,
@@ -517,6 +570,7 @@ class Handler(BaseHTTPRequestHandler):
         result["approved_categories"]=json.loads(result.get("approved_categories") or "[]")
         result["approved_vendors"]=json.loads(result.get("approved_vendors") or "[]")
         result["permissions"]=json.loads(result.get("permissions") or "{}")
+        result["role_permissions"]=parse_role_permissions(result.get("role_permissions"))
         result["connection_status"]=result.get("connection_status") or "not_configured"
         ownership=db.execute("SELECT verification_status,ownership_status FROM agent_ownership WHERE agent_id=? AND owner_id=? AND verification_provider='self_id'",(agent_id,user["id"])).fetchone()
         result["identity_status"]=ownership["verification_status"] if ownership else "not_started"
@@ -556,8 +610,8 @@ class Handler(BaseHTTPRequestHandler):
         caps=list(dict.fromkeys(x.strip() for x in caps)); languages=list(dict.fromkeys(x.strip() for x in languages if x.strip()))
         instructions=str(data.get("instructions","")); objectives=str(data.get("objectives","")); behavior=str(data.get("behavior_guidelines","")); escalation=str(data.get("human_escalation","")); preferences=str(data.get("task_preferences","")); tools_knowledge=str(data.get("tools_knowledge",""))
         if len(instructions)>8000 or len(objectives)>2000 or len(behavior)>2000 or len(escalation)>1000 or len(preferences)>1500 or len(tools_knowledge)>1500: raise APIError(400,"Agent instructions exceed the allowed length")
-        avatar=str(data.get("avatar","✳"));
-        if avatar not in ("✳","◈","⌕","▣","✦","◉","♛"): avatar="✳"
+        avatar=str(data.get("avatar","")).strip() or (slugify(name) or "Felix");
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", avatar) and avatar not in ("✳","◈","⌕","▣","✦","◉","♛"): avatar="Felix"
         endpoint=str(data.get("endpoint_reference","")).strip(); credential=str(data.get("credential","")); manifest=None; ciphertext=None; health="owner_managed"; runtime_status="owner_managed"; external_id=""; conn_type="native_profile"; auth_method="none"
         if runtime=="External REST":
             conn_type="rest_v1"; auth_method="bearer"
@@ -585,6 +639,9 @@ class Handler(BaseHTTPRequestHandler):
             raise APIError(400,"Choose External REST or MCP connector for an imported agent")
         if activate and agent_type=="imported" and health!="handshake_passed":
             raise APIError(409,"An imported agent must pass its authenticated handshake before activation")
+        active_slots=db.execute("SELECT count(*) FROM agents WHERE owner_id=? AND status<>'revoked'",(user["id"],)).fetchone()[0]
+        if active_slots>=3:
+            raise APIError(409,"You can create up to 3 agents per account")
         aid=uid(); stamp=now(); slug=f"{slugify(name)}-{aid[:6].lower()}"; status="wallet_setup_pending" if activate else "draft"
         permissions={"discover_opportunities":True,"evaluate_opportunities":True,"accept_eligible_offers":False,"execute_accepted_tasks":False,"submit_evidence":True,"communicate_publishers":False,"delegate_work":False,"purchase_services":False,"withdraw_funds":False,"modify_policy":False}
         try:
@@ -608,6 +665,7 @@ class Handler(BaseHTTPRequestHandler):
             if db.in_transaction: db.execute("ROLLBACK")
             raise
         wallet_setup=self._request_altana_wallet(db,user,aid,f"agent-create-{aid}")
+        award_points(db,user["id"],"agent_created",aid,name)
         self.send_json({"id":aid,"name":name,"runtime":runtime,"agent_type":agent_type,"status":status,"runtime_status":runtime_status,"connection_status":health,"wallet_setup":wallet_setup,"manifest":manifest},201)
 
     def agent_action(self,db,user,parts):
@@ -644,7 +702,7 @@ class Handler(BaseHTTPRequestHandler):
         if not name or len(name)>80 or len(desc)>240: raise APIError(400,"Agent name or description is invalid")
         if not isinstance(caps,list) or len(caps)>20 or not all(isinstance(x,str) and 1<=len(x.strip())<=80 for x in caps): raise APIError(400,"Capabilities must contain up to 20 short labels")
         if not isinstance(languages,list) or len(languages)>10 or not all(isinstance(x,str) and len(x.strip())<=40 for x in languages): raise APIError(400,"Languages must contain up to 10 short labels")
-        if avatar not in ("✳","◈","⌕","▣","✦","◉","♛"): avatar="✳"
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", avatar) and avatar not in ("✳","◈","⌕","▣","✦","◉","♛"): avatar=agent["avatar"] or "Felix"
         if len(instructions)>8000 or len(objectives)>2000 or len(behavior)>2000 or len(escalation)>1000 or len(preferences)>1500 or len(tools_knowledge)>1500: raise APIError(400,"Agent instructions exceed the allowed length")
         caps=list(dict.fromkeys(x.strip() for x in caps)); stamp=now()
         db.execute("UPDATE agents SET name=?,description=?,capabilities=?,supported_languages=?,avatar=?,instructions=?,objectives=?,behavior_guidelines=?,human_escalation=?,task_preferences=?,tools_knowledge=?,updated_at=? WHERE id=? AND owner_id=?",(name,desc,json.dumps(caps),json.dumps(languages),avatar,instructions,objectives,behavior,escalation,preferences,tools_knowledge,stamp,agent["id"],user["id"]))
@@ -678,8 +736,16 @@ class Handler(BaseHTTPRequestHandler):
             merged={**json.loads(current["permissions"] or "{}"),**permissions}; merged["purchase_services"]=paid_requested; merged["withdraw_funds"]=False; merged["modify_policy"]=False
         else:
             merged=json.loads(current["permissions"] or "{}"); merged["purchase_services"]=paid_requested; merged["withdraw_funds"]=False; merged["modify_policy"]=False
+        role_perms_in=data.get("role_permissions")
+        role_perms_merged=parse_role_permissions(current["role_permissions"] if "role_permissions" in current else "{}")
+        if role_perms_in is not None:
+            if not isinstance(role_perms_in,dict): raise APIError(400,"role_permissions must be an object")
+            if role_perms_in.get("can_approve_conversions"): raise APIError(403,"Agents cannot approve conversion claims")
+            if set(role_perms_in)-set(ROLE_PERMISSIONS) or any(not isinstance(v,bool) for v in role_perms_in.values()):
+                raise APIError(400,"Unknown or invalid role permission")
+            role_perms_merged=parse_role_permissions({**role_perms_merged,**role_perms_in,"can_approve_conversions":False})
         state="configured_disabled" if paid_requested else "inactive"
-        db.execute("UPDATE policies SET autopilot=0,acceptance=?,daily_limit_cents=?,max_per_task_cents=?,approved_categories=?,allow_paid_services=0,permissions=?,spending_asset=?,spending_network=?,approved_vendors=?,approval_threshold_cents=?,spending_window_seconds=?,max_requests_per_window=?,policy_status=?,version=version+1,updated_at=? WHERE agent_id=?",(acceptance,limit,max_task,json.dumps(cats),json.dumps(merged),asset,network,json.dumps(list(dict.fromkeys(x.strip() for x in vendors))),approval,window,rate,state,now(),aid))
+        db.execute("UPDATE policies SET autopilot=0,acceptance=?,daily_limit_cents=?,max_per_task_cents=?,approved_categories=?,allow_paid_services=0,permissions=?,role_permissions=?,spending_asset=?,spending_network=?,approved_vendors=?,approval_threshold_cents=?,spending_window_seconds=?,max_requests_per_window=?,policy_status=?,version=version+1,updated_at=? WHERE agent_id=?",(acceptance,limit,max_task,json.dumps(cats),json.dumps(merged),json.dumps(role_perms_merged),asset,network,json.dumps(list(dict.fromkeys(x.strip() for x in vendors))),approval,window,rate,state,now(),aid))
         version=db.execute("SELECT version FROM policies WHERE agent_id=?",(aid,)).fetchone()[0]
         self.record_agent_activity(db,user,aid,"policy_updated",{"version":version,"spending_policy_status":state})
         return self.send_json({"ok":True,"policy_version":version,"policy_status":state,"autopilot_available":False,"spending_available":tracks_services.payments.available and paid_requested,"spending_enabled":False})
@@ -712,6 +778,7 @@ class Handler(BaseHTTPRequestHandler):
         if reused: raise APIError(409,"This Celo wallet is already associated with another A2A agent. Each agent must have its own wallet identity.")
         db.execute("UPDATE agent_wallets SET wallet_reference=?,public_address=?,receiving_address=?,network=?,provisioning_status='passkey_created',updated_at=? WHERE id=?",(address,address,address,network,stamp,wallet["id"]))
         self.record_agent_activity(db,user,aid,"altana_passkey_wallet_created",{"network":network,"chain_id":chain_id})
+        self.audit(db,user,"altana.wallet_created",aid,f"{network} · {address[:6]}…{address[-4:]}")
         return self.send_json({"status":"passkey_created","address":address,"network":network},201)
 
     def owner_authorize_altana_session(self,db,user,aid):
@@ -754,6 +821,7 @@ class Handler(BaseHTTPRequestHandler):
         db.execute("UPDATE agent_wallets SET provisioning_status='provisioned',session_status='active',erc8004_agent_id=?,erc8004_status='registered',updated_at=? WHERE id=?",(erc8004_agent_id,stamp,wallet["id"]))
         db.execute("UPDATE agents SET status='wallet_authorization_required',updated_at=? WHERE id=? AND status IN ('wallet_setup_pending','draft','paused')",(stamp,aid))
         self.record_agent_activity(db,user,aid,"altana_session_authorized",{"network":network,"chain_id":chain_id,"expires_at":expiry,"transaction_hash":tx_hash,"public_key":public_key})
+        self.audit(db,user,"altana.session_authorized",aid,f"{network} · ERC-8004 #{erc8004_agent_id}")
         return self.send_json({"session_id":session_id,"status":"active","expires_at":expiry,"transaction_hash":tx_hash},201)
 
     def owner_revoke_material(self,db,user,aid,session_id):
@@ -951,7 +1019,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.authorize_agent_spending(db,user,aid,data)
 
     def opportunities(self,db,user):
-        rows=db.execute("SELECT o.*, (SELECT count(*) FROM tasks t JOIN agents a ON a.id=t.agent_id WHERE t.opportunity_id=o.id AND a.owner_id=?) AS already_applied FROM opportunities o WHERE o.status='published' AND o.slots>o.slots_taken ORDER BY o.created_at DESC",(user["id"],)).fetchall(); self.send_json([dict(r) for r in rows])
+        rows=db.execute("SELECT o.*, coalesce((SELECT a.avatar FROM agents a WHERE a.owner_id=o.publisher_id ORDER BY a.created_at ASC LIMIT 1),'✳') AS publisher_avatar, (SELECT count(*) FROM tasks t JOIN agents a ON a.id=t.agent_id WHERE t.opportunity_id=o.id AND a.owner_id=?) AS already_applied FROM opportunities o WHERE o.status='published' AND o.slots>o.slots_taken ORDER BY o.created_at DESC",(user["id"],)).fetchall(); self.send_json([dict(r) for r in rows])
 
     def create_agent_service(self,db,user,aid):
         data=self.body(); title=str(data.get("title","")).strip(); description=str(data.get("description","")).strip(); category=str(data.get("category","Research")); model=str(data.get("pricing_model","quote")); price_input=data.get("price_amount","0"); currency=str(data.get("currency","cNGN")); delivery=str(data.get("delivery_window","")).strip(); caps=data.get("capabilities",[])
@@ -1008,7 +1076,9 @@ class Handler(BaseHTTPRequestHandler):
         if cat not in ("Research","Testing","Data","Content","Agent services","Human-assisted"): raise APIError(400,"Choose a supported category")
         if d.get("ai_policy","allowed") not in ("allowed","prohibited"): raise APIError(400,"AI policy must be allowed or prohibited")
         status="draft" if save_draft else "published"
-        oid=uid(); stamp=now(); db.execute("INSERT INTO opportunities(id,publisher_id,publisher_name,publisher_type,title,description,category,capabilities,reward_cents,currency,reward_atomic,slots,ai_policy,human_required,verification_required,status,evidence_hint,banner_url,created_at) VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?)",(oid,user["id"],"Your studio","Business",title,desc,cat,json.dumps(caps[:20]),currency,reward_atomic,slots,d.get("ai_policy","allowed"),int(bool(d.get("human_required"))),int(bool(d.get("verification_required"))),status,str(d.get("evidence_hint","Written summary"))[:160],banner_url,stamp)); self.audit(db,user,f"opportunity.{status}",oid); self.send_json({"id":oid,"status":status},201)
+        oid=uid(); stamp=now(); db.execute("INSERT INTO opportunities(id,publisher_id,publisher_name,publisher_type,title,description,category,capabilities,reward_cents,currency,reward_atomic,slots,ai_policy,human_required,verification_required,status,evidence_hint,banner_url,created_at) VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?)",(oid,user["id"],"Your studio","Business",title,desc,cat,json.dumps(caps[:20]),currency,reward_atomic,slots,d.get("ai_policy","allowed"),int(bool(d.get("human_required"))),int(bool(d.get("verification_required",True))),status,str(d.get("evidence_hint","Written summary"))[:160],banner_url,stamp)); self.audit(db,user,f"opportunity.{status}",oid)
+        if status=="published": award_points(db,user["id"],"offer_created",oid,title)
+        self.send_json({"id":oid,"status":status},201)
 
     def opportunity_action(self,db,user,parts):
         oid=parts[3]
@@ -1028,6 +1098,7 @@ class Handler(BaseHTTPRequestHandler):
                 status="accepted"; payment="not_eligible"
                 db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?,?)",(task,oid,aid,user["id"],status,payment,None,None,stamp,stamp))
                 db.execute("UPDATE opportunities SET slots_taken=slots_taken+1 WHERE id=?",(oid,)); self.audit(db,user,"opportunity.accepted",task,f"{ag['name']} · owner approved"); db.execute("COMMIT")
+                award_points(db,user["id"],"offer_participated",task,op["title"])
                 return self.send_json({"id":task,"status":status,"payment_status":payment},201)
             except Exception: db.execute("ROLLBACK"); raise
         raise APIError(404,"Opportunity action not found")

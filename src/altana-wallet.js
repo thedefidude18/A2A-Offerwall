@@ -4,7 +4,7 @@ import { parseUnits } from 'viem';
 
 const eventAttributionTag = (import.meta.env.VITE_CELO_ATTRIBUTION_TAG || 'celo_84584378579e').trim();
 if (!/^celo_[a-z0-9_]{1,26}$/.test(eventAttributionTag)) throw new Error('Set a valid Celo event attribution tag before building the wallet client.');
-const targetNetwork = (import.meta.env.VITE_ALTANA_NETWORK || 'celo-sepolia').trim().toLowerCase();
+const targetNetwork = (import.meta.env.VITE_ALTANA_NETWORK || 'celo-mainnet').trim().toLowerCase();
 const useSepolia = targetNetwork === 'celo-sepolia';
 const activeChain = useSepolia ? CELO_SEPOLIA : CELO;
 const chainId = useSepolia ? 11142220 : 42220;

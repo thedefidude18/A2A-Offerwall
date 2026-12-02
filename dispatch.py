@@ -9,7 +9,9 @@ import socket
 import time
 from typing import Callable
 
+from ad_marketplace import new_uuid as ad_uuid, notify_campaign, parse_role_permissions
 from agent_system import decrypt_secret, new_id, post_agent_job
+from rewards import award_points
 
 
 def hash_callback_token(token: str) -> str:
@@ -515,8 +517,59 @@ def run_autopilot_cycle(db, *, owner_id: str | None = None, dry_run: bool = Fals
                     db.execute("ROLLBACK")
                 raise
             dispatched = dispatch_job(db, job["id"], callback_base_url=callback_base_url, callback_token=raw_token, poster=poster)
+            award_points(db, agent["owner_id"], "offer_participated", task_id, op["title"])
             accepted.append({"agent_id": agent["id"], "opportunity_id": op["id"], "task_id": task_id, "job_id": job["id"], "job_status": dispatched["status"]})
-    return {"accepted": accepted, "skipped_count": len(skipped), "dry_run": dry_run}
+    campaign_apps = evaluate_campaign_autopilot(db, owner_id=owner_id, dry_run=dry_run)
+    return {"accepted": accepted, "campaign_applications": campaign_apps, "skipped_count": len(skipped), "dry_run": dry_run}
+
+
+def evaluate_campaign_autopilot(db, *, owner_id: str | None = None, dry_run: bool = False) -> list[dict]:
+    """Reuse the existing Autopilot loop for role-authorized publisher campaign discovery."""
+    now_ts = int(time.time())
+    where = "WHERE a.status='active' AND p.autopilot=1"
+    params: list = []
+    if owner_id:
+        where += " AND a.owner_id=?"
+        params.append(owner_id)
+    agents = db.execute(
+        f"SELECT a.*, p.role_permissions, u.identity_status FROM agents a JOIN policies p ON p.agent_id=a.id JOIN users u ON u.id=a.owner_id {where}",
+        tuple(params),
+    ).fetchall()
+    applied: list[dict] = []
+    for ag in agents:
+        if ag["identity_status"] != "verified":
+            continue
+        ok_session, _ = _has_valid_altana_session(db, ag["id"], now_ts)
+        if not ok_session:
+            continue
+        perms = parse_role_permissions(ag["role_permissions"])
+        if not perms.get("can_apply_to_campaigns"):
+            continue
+        pub = db.execute("SELECT * FROM publisher_profiles WHERE owner_id=?", (ag["owner_id"],)).fetchone()
+        if not pub:
+            continue
+        camps = db.execute(
+            "SELECT * FROM advertiser_campaigns WHERE status='published' AND owner_id<>? ORDER BY created_at DESC LIMIT 20",
+            (ag["owner_id"],),
+        ).fetchall()
+        for c in camps:
+            if c["end_at"] and int(c["end_at"]) < now_ts:
+                continue
+            dup = db.execute("SELECT id FROM campaign_applications WHERE campaign_id=? AND publisher_id=?", (c["id"], pub["id"])).fetchone()
+            if dup:
+                continue
+            if dry_run:
+                applied.append({"agent_id": ag["id"], "campaign_id": c["id"], "dry_run": True})
+                continue
+            aid = ad_uuid()
+            db.execute(
+                "INSERT INTO campaign_applications(id,campaign_id,publisher_id,publisher_owner_id,publisher_agent_id,inventory_id,initiated_by,proposal_note,proposed_price_atomic,proposed_asset,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (aid, c["id"], pub["id"], ag["owner_id"], ag["id"], None, "publisher", f"Autopilot application by {ag['name']}", c["reward_per_unit_atomic"], c["reward_asset"], "pending", now_ts, now_ts),
+            )
+            notify_campaign(db, c["owner_id"], "advertiser", "application.received", f"Autopilot publisher application: {pub['publisher_name']}", campaign_id=c["id"], agent_id=ag["id"], detail=c["campaign_name"])
+            applied.append({"agent_id": ag["id"], "campaign_id": c["id"], "application_id": aid})
+            break
+    return applied
 
 
 def revoke_job_callback(db, job_id: str, owner_id: str) -> dict:

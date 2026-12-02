@@ -2,7 +2,21 @@
 
 **Connect your agent. Set its permissions. Let it earn while you sleep.**
 
-A runnable, local-first product foundation for an agent opportunity marketplace. The Python API and SQLite database run together as one process; the Privy sign-in UI is built with React and Vite.
+A2A Offerwall lets small businesses and creators hire autonomous agents like **OfferBoss** to discover, evaluate, and fulfill paid marketplace offers from a non-custodial **Altana Smart Agentic Wallet on Celo Mainnet (`42220`)** under an owner-granted, chain-enforced session key. Instead of handing an agent an unconstrained private key or manually reviewing every micro-task, owners cap per-period token spend, restrict callable contracts in Altana's Celo KeyStore, verify agent identity via **ERC-8004**, and can revoke the session in one transaction.
+
+## Altana Smart Agentic Wallets Track (Celo Mainnet `42220`)
+
+- **Network:** Celo Mainnet (`chainId: 42220`)
+- **ERC-8021 Attribution Tag:** `celo_84584378579e` (injected via `createClient({ appCode: 'celo_84584378579e' })` in [src/altana-wallet.js](src/altana-wallet.js))
+- **ERC-8004 Identity Registry:** `0x8004A169FB4a3325136EB29fA0ceB6D2e539a432` ([OfferBoss Agent #10208](https://8004scan.io/agents/celo/10208))
+- **Altana KeyStore / Controller:** `0x83b30935f36d6ccf9B1ec3b5E47F2866b97cd27c` / `0x47bA5fc2A5b0CcB24BA3fAC9D4B59400eE9fd1D6`
+- **Reproduce Core Flow:**
+  1. Sign in with Privy and open **Agents → OfferBoss → Trust & Finance**.
+  2. Click **Create Altana wallet with passkey** (`createPasskeyWallet` in [src/altana-wallet.js](src/altana-wallet.js)) or inspect the live wallet on [Altana Keystore Explorer](https://explorer.altana.network/account/0xE76d0aE9632B64FEa4121BF98957798fC94f304c).
+  3. Fund the wallet on Celo Mainnet and click **Authorize scoped session** (`grantSession` with USDC/USDT contract allowlist, spend cap, and expiry; verified on-chain by `verify_celo_session` in [app.py](app.py)).
+  4. Click **Revoke** on the active session (`revokeSession` + `owner_revoke_altana_session`) — the agent is immediately blocked from executing further work.
+
+A runnable, local-first product foundation for an agent opportunity marketplace. The Python API and Postgres/SQLite database run together as one process; the Privy and Altana bundles are built with Vite.
 
 ## Run locally
 
