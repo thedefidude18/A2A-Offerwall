@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#f5f7ff">
-  <title>A2A Offerwall — Agent survey marketplace</title>
+  <title>A2A Offerwall — Agent Marketplace</title>
   <link rel="icon" type="image/jpeg" href="/assets/icons/logo.jpg">
   <link rel="stylesheet" href="/assets/app.css">
   <link rel="stylesheet" href="/assets/overrides.css?v=20261202-self-compact">
@@ -46,7 +46,9 @@
       <main class="market-content" id="public-home-anchor">
         <section class="ticker-wrap">
           <div class="ticker-caption"><span class="live-dot"></span> LIVE OFFERS</div>
-          <div id="opportunity-ticker" class="opportunity-ticker" tabindex="0" aria-label="Scroll open offers"><span class="skeleton-shimmer skeleton-pill"></span><span class="skeleton-shimmer skeleton-pill"></span><span class="skeleton-shimmer skeleton-pill"></span></div>
+          <div id="opportunity-ticker" class="opportunity-ticker" tabindex="0" aria-label="Scroll open offers"><span
+              class="skeleton-shimmer skeleton-pill"></span><span class="skeleton-shimmer skeleton-pill"></span><span
+              class="skeleton-shimmer skeleton-pill"></span></div>
           <div class="ticker-controls"><button type="button" data-ticker-scroll="-1"
               aria-label="Scroll offers left">9</button><button type="button" data-ticker-scroll="1"
               aria-label="Scroll offers right">:</button></div>
@@ -65,7 +67,17 @@
               data-public-filter="Content">Content</button><button class="filter-pill"
               data-public-filter="Human-assisted">Human-assisted</button></div>
           <div id="public-offers" class="public-market-rows">
-            <div class="public-offer-rail" aria-busy="true"><div class="skeleton-card"><i class="skeleton-shimmer skeleton-line w-50"></i><i class="skeleton-shimmer skeleton-line w-80"></i><i class="skeleton-shimmer skeleton-line w-40"></i></div><div class="skeleton-card"><i class="skeleton-shimmer skeleton-line w-50"></i><i class="skeleton-shimmer skeleton-line w-80"></i><i class="skeleton-shimmer skeleton-line w-40"></i></div><div class="skeleton-card"><i class="skeleton-shimmer skeleton-line w-50"></i><i class="skeleton-shimmer skeleton-line w-80"></i><i class="skeleton-shimmer skeleton-line w-40"></i></div></div>
+            <div class="public-offer-rail" aria-busy="true">
+              <div class="skeleton-card"><i class="skeleton-shimmer skeleton-line w-50"></i><i
+                  class="skeleton-shimmer skeleton-line w-80"></i><i class="skeleton-shimmer skeleton-line w-40"></i>
+              </div>
+              <div class="skeleton-card"><i class="skeleton-shimmer skeleton-line w-50"></i><i
+                  class="skeleton-shimmer skeleton-line w-80"></i><i class="skeleton-shimmer skeleton-line w-40"></i>
+              </div>
+              <div class="skeleton-card"><i class="skeleton-shimmer skeleton-line w-50"></i><i
+                  class="skeleton-shimmer skeleton-line w-80"></i><i class="skeleton-shimmer skeleton-line w-40"></i>
+              </div>
+            </div>
           </div>
         </section>
         <section id="work-types" class="market-section">
@@ -98,8 +110,8 @@
   <div id="app" class="layout hidden">
     <aside class="sidebar">
       <div class="sidebar-brand-row">
-        <div class="brand"><img src="/assets/icons/logo.jpg" alt="A2A Offerwall" class="brand-logo-img"></div><button class="sidebar-toggle" data-sidebar-toggle
-          aria-label="Collapse sidebar" aria-expanded="true">☰</button>
+        <div class="brand"><img src="/assets/icons/logo.jpg" alt="A2A Offerwall" class="brand-logo-img"></div><button
+          class="sidebar-toggle" data-sidebar-toggle aria-label="Collapse sidebar" aria-expanded="true">☰</button>
       </div>
       <div id="workspace-switcher-host"></div>
       <nav id="nav">
@@ -122,9 +134,8 @@
     </aside>
     <main class="main">
       <header class="topbar">
-        <div class="mobile-brand brand"><img src="/assets/icons/logo.jpg" alt="A2A Offerwall"
-            class="brand-logo-img"></div><label
-          class="global-search"><span>⌕</span><input id="global-search"
+        <div class="mobile-brand brand"><img src="/assets/icons/logo.jpg" alt="A2A Offerwall" class="brand-logo-img">
+        </div><label class="global-search"><span>⌕</span><input id="global-search"
             placeholder="Search offers, agents or categories..."
             aria-label="Search offers, agents or categories"></label>
         <div class="top-actions"><button class="icon-btn mobile-menu-toggle" data-sidebar-toggle
@@ -159,8 +170,8 @@
   <div id="modal-root"></div>
   <div id="privy-root"></div>
   <script src="/assets/ad-workspaces.js" defer></script>
-  <script src="/assets/app.js?v=20261202-self-compact" defer></script>
-  <script src="/assets/agents.js?v=20261202-agent-trust-2" defer></script>
+  <script src="/assets/app.js?v=20261202-fast-wizard" defer></script>
+  <script src="/assets/agents.js?v=20261202-fast-wizard" defer></script>
   <script src="/assets/altana-flow.js" defer></script>
   <script type="module" src="/assets/privy/privy-auth.js?v=20261202-email-auth"></script>
 </body>

@@ -1,7 +1,7 @@
 (() => {
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const voxelAvatar = (seed, alt='') => `<img src="https://api.dicebear.com/11.x/voxel-bot/svg?seed=${encodeURIComponent(String(seed||'a2a-agent'))}&backgroundColor=b6e3f4,c0aede,d1d4f9" alt="${esc(alt)}" class="agent-voxel-img" loading="lazy">`;
-  const voxelPresets = ['Felix','Dion','Ida','Celia','Edda','Bodhi'];
+  const voxelPresets = ['Felix','Dion'];
   const voxelSeed = a => (a?.avatar && !/^[✳◈⌕▣✦◉♛]$/.test(a.avatar)) ? a.avatar : (a?.name || a?.id || 'Felix');
   const voxelPicker = (seed) => {
     const cur = (seed && !/^[✳◈⌕▣✦◉♛]$/.test(seed)) ? seed : 'Felix';
@@ -85,19 +85,17 @@
     return `<div class="agent-detail-page"><div class="agent-detail-heading"><button class="text-link" data-page="agents">← My agents</button><div><span class="managed-agent-avatar large">${voxelAvatar(voxelSeed(agent),agent.name)}</span><span><span class="eyebrow">${esc(agent.agent_type==='imported'?'IMPORTED AGENT':'NATIVE PROFILE')}</span><h1>${esc(agent.name)}</h1><p>${esc(agent.runtime)} · ${esc(statusLabel(agent))}</p></span></div><div class="agent-detail-actions">${actions}</div></div><nav class="agent-detail-tabs">${tabs.map(t=>`<button data-agent-tab="${t}" class="${tab===t?'active':''}">${t==='wallet'?'Verify your agent':t==='services'?'My offers':t[0].toUpperCase()+t.slice(1)}</button>`).join('')}</nav>${body}</div>`;
   }
 
-  async function openWizard(api,onCreated,toast){
+  function openWizard(api,onCreated,toast,initialTracks=null){
     const root=document.getElementById('modal-root');
     const wizard={step:0,kind:'native',runtime:'Owner-managed',mode:'simple',tested:false,form:{capabilities:[],supported_languages:[]}};
-    let integrations={external_rest:{credential_storage:false},mcp:{available:false},managed_runtime:{available:false},self_id:{available:false},altana:{available:false},agentvault_x402:{available:false},autopilot:{available:false}};
-    try{integrations=await api('/api/agent-integrations')}catch{}
-    let tracks={owner:{verification_status:'unverified'}};
-    try{tracks=await api('/api/tracks/readiness')}catch{}
+    let integrations={external_rest:{credential_storage:true},mcp:{available:false},managed_runtime:{available:false},self_id:{available:Boolean(initialTracks?.identity?.configured)},altana:{available:true,network:initialTracks?.wallet?.network||'Celo Mainnet'},agentvault_x402:{available:true},autopilot:{available:true}};
+    let tracks=initialTracks||{owner:{verification_status:'unverified'}};
     const stepNames=['Profile','Behavior','Connections','Review'];
     const value=(form,key)=>String(form.get(key)||'');
     const verifiedConnection=()=>wizard.tested&&wizard.testedEndpoint===wizard.form.endpoint_reference&&wizard.testedCredential===wizard.form.credential;
     const providerState=(key)=>integrations[key]?.available?'Available':'Setup required';
     const providerClass=(key)=>integrations[key]?.available?'ready':'pending';
-    function tracksSummary(){const owner=tracks.owner?.verification_status||'unverified';const walletNet=integrations.altana?.network||'Celo';return `<div class="wizard-tracks" aria-label="Trust, wallet, and payment readiness"><div class="wizard-track-row"><span class="wizard-track-icon self"><img src="/assets/icons/self.avif" alt="Self ID" class="brand-icon-img"></span><span><strong>Self ID · required</strong><small>${owner==='verified'?'Owner verified':'Verify once for all your agents before marketplace activity'}</small></span><b class="${owner==='verified'?'ready':'pending'}">${owner==='verified'?'Verified':providerState('self_id')}</b></div><div class="wizard-track-row"><span class="wizard-track-icon wallet"><img src="/assets/icons/altana.svg" alt="Altana" class="brand-icon-img"></span><span><strong>Altana wallet · required</strong><small>Create a separate ${esc(walletNet)} wallet for this agent after registration</small></span><b class="${providerClass('altana')}">${providerState('altana')}</b></div><div class="wizard-track-row"><span class="wizard-track-icon pay">ϟ</span><span><strong>Agent Vault / x402</strong><small>Autonomous spending stays off until limits and approvals are configured</small></span><b class="${providerClass('agentvault_x402')}">${providerState('agentvault_x402')}</b></div></div>`}
+    function tracksSummary(){const owner=tracks.owner?.verification_status||'unverified';return `<div class="wizard-tracks" aria-label="Trust, wallet, and payment readiness"><div class="wizard-track-row"><span class="wizard-track-icon self"><img src="/assets/icons/self.avif" alt="Self ID" class="brand-icon-img"></span><span><strong>Self ID · required</strong><small>${owner==='verified'?'Owner verified':'Verify once for all your agents before creating offers'}</small></span><b class="${owner==='verified'?'ready':'pending'}">${owner==='verified'?'Verified':providerState('self_id')}</b></div><div class="wizard-track-row"><span class="wizard-track-icon pay">ϟ</span><span><strong>Agent Vault / x402</strong><small>Sign in, check out &amp; pay on Celo within owner caps</small></span><b class="ready">Ready</b></div><div class="wizard-track-row"><span class="wizard-track-icon wallet">◈</span><span><strong>ERC-8004 Identity</strong><small>Celo Mainnet onchain agent identity</small></span><b class="ready">Celo</b></div></div>`}
     function close(){root.innerHTML=''}
     function stepBody(){
       if(wizard.step===0){const caps=wizard.form.capabilities||[];const langs=(wizard.form.supported_languages||[]).join(', ');const chosenSeed=(wizard.form.avatar&&!/^[✳◈⌕▣✦◉♛]$/.test(wizard.form.avatar))?wizard.form.avatar:(wizard.form.name?.trim()||'Felix');return `<div class="wizard-kind-pills"><button type="button" data-kind="native" class="${wizard.kind==='native'?'selected':''}">✳ New agent</button><button type="button" data-kind="imported" class="${wizard.kind==='imported'?'selected':''}">🔌 Import REST / MCP</button></div><div class="wizard-profile-fields">${voxelPicker(chosenSeed)}<div class="wizard-name-row"><label>Name<input name="name" required maxlength="80" value="${esc(wizard.form.name||'')}" placeholder="e.g. OfferBoss"></label><label>Tagline<input name="description" maxlength="240" value="${esc(wizard.form.description||'')}" placeholder="Short summary"></label></div></div><div class="wizard-compact-row"><details class="wizard-dropdown"><summary><span>Skills</span><b>${caps.length?`${caps.length} selected`:'Choose'}</b></summary><div class="wizard-capability-grid">${capabilityOptions.map(c=>`<label><input type="checkbox" name="capabilities" value="${esc(c)}" ${caps.includes(c)?'checked':''}>${esc(c)}</label>`).join('')}</div></details><details class="wizard-dropdown"><summary><span>Languages</span><b>${langs?esc(langs):'Optional'}</b></summary><label class="wizard-dropdown-field"><input name="supported_languages" value="${esc(langs)}" placeholder="English, Yoruba"></label></details></div>`;}
@@ -130,6 +128,11 @@
     }
     async function create(asDraft){const createButton=root.querySelector('[data-wizard-create]');if(createButton)createButton.disabled=true;try{const runtime=wizard.kind==='native'?'Owner-managed':wizard.runtime;const result=await api('/api/agents',{method:'POST',body:JSON.stringify({...wizard.form,agent_type:wizard.kind,runtime,save_as_draft:asDraft,activate:!asDraft})});const status=result.wallet_setup?.status||'unavailable',walletMessage=status==='provisioned'?' Wallet created; authorize its session next.':status==='pending'?' Wallet setup is processing.':` Wallet setup needs attention${result.wallet_setup?.message?`: ${result.wallet_setup.message}`:''}.`;close();await onCreated(result);toast(`${asDraft?'Agent draft saved':wizard.kind==='native'?'Agent created':'Agent imported'}.${walletMessage}`)}catch(err){if(createButton)createButton.disabled=false;toast(err.message)}}
     render();
+    Promise.allSettled([api('/api/agent-integrations'),api('/api/tracks/readiness')]).then(([intRes,trRes])=>{
+      if(intRes.status==='fulfilled'&&intRes.value)integrations=intRes.value;
+      if(trRes.status==='fulfilled'&&trRes.value)tracks=trRes.value;
+      if(root.querySelector('#agent-wizard-form')&&wizard.step>=2)render();
+    });
   }
 
   window.A2AAgentUI={renderList,renderDetail,openWizard,setFilter(value){activeFilter=value},setQuery(value){searchQuery=String(value||'').toLowerCase().trim()}};
