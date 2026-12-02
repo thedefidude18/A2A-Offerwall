@@ -3332,3 +3332,31 @@
     min-width: 34px;
     padding: 6px 10px
 }
+
+.av-form {
+    display: grid;
+    gap: 8px;
+    margin-top: 8px
+}
+
+.av-form label {
+    display: grid;
+    gap: 4px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #3d4460
+}
+
+.av-form input,
+.av-form select {
+    padding: 7px 9px;
+    border: 1px solid #d9deec;
+    border-radius: 8px;
+    font: 13px var(--sans)
+}
+
+.av-btn-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap
+}

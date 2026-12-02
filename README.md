@@ -2,19 +2,19 @@
 
 **Connect your agent. Set its permissions. Let it earn while you sleep.**
 
-A2A Offerwall lets small businesses and creators hire autonomous agents like **OfferBoss** to discover, evaluate, and fulfill paid marketplace offers from a non-custodial **Altana Smart Agentic Wallet on Celo Mainnet (`42220`)** under an owner-granted, chain-enforced session key. Instead of handing an agent an unconstrained private key or manually reviewing every micro-task, owners cap per-period token spend, restrict callable contracts in Altana's Celo KeyStore, verify agent identity via **ERC-8004**, and can revoke the session in one transaction.
+A2A Offerwall lets small businesses and creators delegate website sign-ins, checkouts, and paid API/data calls to autonomous agents like **OfferBoss** using **Agent Vault** and **x402 on Celo Mainnet (`42220`)**—while cards, passwords, and private keys stay completely out of the agent's hands. Owners enforce per-transaction and daily Agent Card spending caps, restrict approved sites and `usebuy.ai` sellers, verify agent identity on-chain via **ERC-8004 (`#10208`)**, and block over-limit actions automatically.
 
-## Altana Smart Agentic Wallets Track (Celo Mainnet `42220`)
+## Online & Onchain Checkout Track (Agent Vault + Celo x402)
 
-- **Network:** Celo Mainnet (`chainId: 42220`)
-- **ERC-8021 Attribution Tag:** `celo_84584378579e` (injected via `createClient({ appCode: 'celo_84584378579e' })` in [src/altana-wallet.js](src/altana-wallet.js))
-- **ERC-8004 Identity Registry:** `0x8004A169FB4a3325136EB29fA0ceB6D2e539a432` ([OfferBoss Agent #10208](https://8004scan.io/agents/celo/10208))
-- **Altana KeyStore / Controller:** `0x83b30935f36d6ccf9B1ec3b5E47F2866b97cd27c` / `0x47bA5fc2A5b0CcB24BA3fAC9D4B59400eE9fd1D6`
+- **Agent Vault Integration:** MCP server (`https://mcp.agentvault.io/mcp`), Agent Vault Dashboard Wallet (`https://app.agentvault.io/dashboard/wallet`), and opaque vault token enforcement (`POST /api/agents/{id}/agentvault/connect` & `POST /api/agents/{id}/agentvault/checkout-check` in [app.py](app.py)).
+- **x402 on Celo Mainnet (`eip155:42220`):** Native facilitator (`https://api.x402.celo.org`) and [buy](https://usebuy.ai) gateway (`https://gateway.usebuy.ai`) using `USDC` / `USDT` / `USAT` (zero CELO gas required).
+- **ERC-8004 Identity:** `0x8004A169FB4a3325136EB29fA0ceB6D2e539a432` ([OfferBoss Agent #10208](https://8004scan.io/agents/celo/10208))
+- **ERC-8021 Attribution Tag:** `celo_84584378579e`
 - **Reproduce Core Flow:**
   1. Sign in with Privy and open **Agents → OfferBoss → Trust & Finance**.
-  2. Click **Create Altana wallet with passkey** (`createPasskeyWallet` in [src/altana-wallet.js](src/altana-wallet.js)) or inspect the live wallet on [Altana Keystore Explorer](https://explorer.altana.network/account/0xE76d0aE9632B64FEa4121BF98957798fC94f304c).
-  3. Fund the wallet on Celo Mainnet and click **Authorize scoped session** (`grantSession` with USDC/USDT contract allowlist, spend cap, and expiry; verified on-chain by `verify_celo_session` in [app.py](app.py)).
-  4. Click **Revoke** on the active session (`revokeSession` + `owner_revoke_altana_session`) — the agent is immediately blocked from executing further work.
+  2. Under **Online & Onchain Checkout · Agent Vault & x402**, enter your Agent Vault Celo wallet address, per-transaction cap, daily cap, and approved sites/sellers (`usebuy.ai`, `booking.com`, `figma.com`), then click **Save Agent Vault & limits**.
+  3. Run a **Website sign-in** or **x402 Celo payment** within the cap (returns an opaque `vault_tok_...` with `credentials_exposed: false` and records any Celo x402 tx hash).
+  4. Click **Test over-limit block** to verify that any spend exceeding the Agent Card limit is denied (`409`) and logged to `financial_audit_log`.
 
 A runnable, local-first product foundation for an agent opportunity marketplace. The Python API and Postgres/SQLite database run together as one process; the Privy and Altana bundles are built with Vite.
 

@@ -298,6 +298,7 @@ class Handler(BaseHTTPRequestHandler):
             user = self.require_user(db)
             if path == "/api/me": return self.send_json({"id": user["id"], "email": None if user.get("privy_user_id") else user["email"], "identity_status": user["identity_status"], "auth_provider": "privy" if user.get("privy_user_id") else "password"})
             if path == "/api/overview": return self.overview(db, user)
+            if path == "/api/wallet/balances" and self.command == "GET": return self.wallet_balances(db, user)
             if path == "/api/profile" and self.command == "GET": return self.profile(db,user)
             if path == "/api/profile" and self.command == "PATCH": return self.update_profile(db,user)
             if path == "/api/tracks/readiness" and self.command == "GET": return self.tracks_readiness(db,user)
@@ -487,6 +488,10 @@ class Handler(BaseHTTPRequestHandler):
         readiness["wallet"]["network"]=CELO_NETWORK_NAME
         readiness["wallet"]["chain_id"]=CELO_CHAIN_ID
         readiness["wallet"]["attribution_tag"]=os.environ.get("VITE_CELO_ATTRIBUTION_TAG","celo_84584378579e").strip()
+        readiness["payments"]["mcp_url"]="https://mcp.agentvault.io/mcp"
+        readiness["payments"]["x402_facilitator"]="https://api.x402.celo.org"
+        readiness["payments"]["buy_gateway"]="https://gateway.usebuy.ai"
+        readiness["payments"]["network"]="Celo Mainnet (eip155:42220)"
         readiness["owner"]={"verification_status":user.get("identity_status","unverified")}
         readiness["identity"]["verifications"]=[dict(row) for row in db.execute("SELECT provider,status,verified_at,expires_at FROM identity_verifications WHERE user_id=? ORDER BY created_at DESC LIMIT 10",(user["id"],))]
         readiness["agents"]=[]
@@ -694,6 +699,8 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts)==6 and parts[4]=="wallet" and parts[5]=="sessions" and self.command=="POST": return self.create_wallet_session(db,user,aid)
         if len(parts)==8 and parts[4]=="wallet" and parts[5]=="sessions" and parts[7]=="revoke" and self.command=="POST": return self.revoke_wallet_session(db,user,aid,parts[6])
         if len(parts)==5 and parts[4]=="spending-authorizations" and self.command=="POST": return self.authorize_agent_spending(db,user,aid)
+        if len(parts)==6 and parts[4]=="agentvault" and parts[5]=="connect" and self.command=="POST": return self.connect_agent_vault(db,user,aid)
+        if len(parts)==6 and parts[4]=="agentvault" and parts[5]=="checkout-check" and self.command=="POST": return self.agentvault_checkout_check(db,user,aid)
         if len(parts)==5 and parts[4] in ("activate","pause","resume","revoke","disconnect") and self.command=="POST": return self.change_agent_status(db,user,agent,aid,parts[4])
         raise APIError(404,"Agent action not found")
 
@@ -1012,6 +1019,93 @@ class Handler(BaseHTTPRequestHandler):
         db.execute("INSERT INTO financial_audit_log(id,agent_id,owner_id,actor_type,actor_id,event_type,policy_version,event_metadata,created_at) VALUES(?,?,?,'owner',?,'payment_rejected',?,?,?)",(uid(),aid,user["id"],user["id"],policy["version"] if policy else None,json.dumps({"vendor":vendor,"category":category,"amount_cents":amount,"reason":reason})[:2000],stamp))
         self.record_agent_activity(db,user,aid,"spending_authorization_rejected",{"vendor":vendor,"category":category,"amount_cents":amount,"reason":reason})
         return self.send_json({"authorization_id":ref,"status":"denied","reason":reason,"payment_sent":False},409)
+
+    def connect_agent_vault(self,db,user,aid):
+        data=self.body(); address=str(data.get("address","")).strip()
+        daily=int(data.get("daily_limit_cents",500) or 0)
+        per_tx=int(data.get("max_per_task_cents",200) or 0)
+        vendors=data.get("approved_vendors",["usebuy.ai","gateway.usebuy.ai","booking.com","figma.com"])
+        if not re.fullmatch(r"0x[a-fA-F0-9]{40}",address): raise APIError(400,"Enter a valid Agent Vault Celo wallet address (0x...)")
+        if daily<1 or per_tx<1 or per_tx>daily: raise APIError(400,"Set valid per-transaction and daily USD limits")
+        if not isinstance(vendors,list) or not vendors: vendors=["usebuy.ai"]
+        vendors=[str(v).strip() for v in vendors if str(v).strip()][:20]
+        agent=db.execute("SELECT id,status FROM agents WHERE id=? AND owner_id=?",(aid,user["id"])).fetchone()
+        if not agent or agent["status"]=="revoked": raise APIError(404,"Agent not found")
+        stamp=now()
+        existing=db.execute("SELECT id FROM agent_wallets WHERE agent_id=? AND provider='AgentVault'",(aid,)).fetchone()
+        if existing:
+            db.execute("UPDATE agent_wallets SET public_address=?,receiving_address=?,network=?,provisioning_status='provisioned',session_status='active',updated_at=? WHERE id=?",(address,address,CELO_NETWORK_NAME,stamp,existing["id"]))
+        else:
+            db.execute("INSERT INTO agent_wallets(id,agent_id,provider,public_address,receiving_address,network,asset_support,provisioning_status,session_status,created_at,updated_at) VALUES(?,?,'AgentVault',?,?,?,?, 'provisioned','active',?,?)",(uid(),aid,address,address,CELO_NETWORK_NAME,"USDC,USDT,USAT",stamp,stamp))
+        policy=db.execute("SELECT permissions,version FROM policies WHERE agent_id=?",(aid,)).fetchone()
+        perms=json.loads(policy["permissions"] or "{}") if policy else {}
+        perms["purchase_services"]=True
+        db.execute("UPDATE policies SET policy_status='active',daily_limit_cents=?,max_per_task_cents=?,spending_asset='USDC',spending_network='eip155:42220',approved_vendors=?,allow_paid_services=1,permissions=?,version=?,updated_at=? WHERE agent_id=?",(daily,per_tx,json.dumps(vendors),json.dumps(perms),(policy["version"]+1 if policy else 1),stamp,aid))
+        self.record_agent_activity(db,user,aid,"agentvault_connected",{"address":address,"daily_limit_cents":daily,"max_per_task_cents":per_tx,"approved_vendors":vendors})
+        self.audit(db,user,"agentvault.connected",aid,f"{address[:6]}…{address[-4:]} · ${(per_tx/100):.2f}/tx")
+        return self.send_json({"ok":True,"provider":"AgentVault","address":address,"daily_limit_cents":daily,"max_per_task_cents":per_tx,"approved_vendors":vendors})
+
+    def agentvault_checkout_check(self,db,user,aid):
+        data=self.body()
+        raw_blob=json.dumps(data)
+        if any(k in data for k in ("card_number","pan","cvv","cvc","password")) or re.search(r"\b\d{13,19}\b",raw_blob):
+            raise APIError(400,"Raw card numbers, CVVs, and passwords are never accepted; pass an opaque Agent Vault token reference only")
+        action_type=str(data.get("action_type","x402_payment")).strip()
+        vendor=str(data.get("vendor","")).strip()
+        amount=int(data.get("amount_cents",0) or 0)
+        tx_hash=str(data.get("tx_hash","")).strip()
+        vault_token=str(data.get("vault_token_ref","")).strip() or f"vault_tok_{uid()[:10]}"
+        if action_type not in ("website_signin","x402_payment") or not vendor or amount<0:
+            raise APIError(400,"Specify action_type, vendor/site, and non-negative amount_cents")
+        agent=db.execute("SELECT id,status FROM agents WHERE id=? AND owner_id=?",(aid,user["id"])).fetchone()
+        if not agent or agent["status"]=="revoked": raise APIError(404,"Agent not found")
+        policy=db.execute("SELECT * FROM policies WHERE agent_id=?",(aid,)).fetchone()
+        av=db.execute("SELECT * FROM agent_wallets WHERE agent_id=? AND provider='AgentVault'",(aid,)).fetchone()
+        if not av or av["provisioning_status"]!="provisioned": raise APIError(409,"Connect an Agent Vault wallet first")
+        stamp=now(); day_start=stamp-86400
+        spent_today=db.execute("SELECT coalesce(sum(amount_cents),0) FROM agent_spending_authorizations WHERE agent_id=? AND status='authorized' AND created_at>=?",(aid,day_start)).fetchone()[0]
+        allowed_vendors=[v.casefold() for v in json.loads(policy["approved_vendors"] or "[]")] if policy else []
+        reason=""
+        if not policy or policy["daily_limit_cents"]<=0: reason="Configure an Agent Vault spending limit first"
+        elif amount>policy["max_per_task_cents"]: reason=f"Blocked by Agent Vault rule: ${(amount/100):.2f} exceeds per-transaction limit (${(policy['max_per_task_cents']/100):.2f})"
+        elif spent_today+amount>policy["daily_limit_cents"]: reason=f"Blocked by Agent Vault rule: ${(amount/100):.2f} exceeds remaining daily cap (${max(0,policy['daily_limit_cents']-spent_today)/100:.2f})"
+        elif allowed_vendors and vendor.casefold() not in allowed_vendors: reason=f"Blocked by Agent Vault rule: {vendor} is not in approved merchants/sites"
+        if tx_hash:
+            if not re.fullmatch(r"0x[a-fA-F0-9]{64}",tx_hash): raise APIError(400,"Invalid Celo transaction hash")
+            verify_celo_receipt(tx_hash)
+        ref=uid(); key=f"av_{ref}"
+        if reason:
+            db.execute("INSERT INTO agent_spending_authorizations(id,agent_id,owner_id,idempotency_key,vendor,category,amount_cents,currency,status,denial_reason,created_at) VALUES(?,?,?,?,?,?,?,'USD','denied',?,?)",(ref,aid,user["id"],key,vendor,action_type,amount,reason,stamp))
+            db.execute("INSERT INTO agent_payments(id,agent_id,owner_id,provider,payment_protocol,request_reference,vendor,amount_atomic,asset,network,status,failure_reason,created_at) VALUES(?,?,?,'AgentVault','x402',?,?,?,?,?,'rejected',?,?)",(uid(),aid,user["id"],tx_hash or vault_token,vendor,str(amount*10000),"USDC","eip155:42220",reason,stamp))
+            db.execute("INSERT INTO financial_audit_log(id,agent_id,owner_id,actor_type,actor_id,event_type,policy_version,event_metadata,created_at) VALUES(?,?,?,'owner',?,'payment_rejected',?,?,?)",(uid(),aid,user["id"],user["id"],policy["version"],json.dumps({"vendor":vendor,"action_type":action_type,"amount_cents":amount,"reason":reason,"vault_token":vault_token})[:2000],stamp))
+            self.record_agent_activity(db,user,aid,"agentvault_limit_blocked",{"vendor":vendor,"amount_cents":amount,"reason":reason})
+            self.audit(db,user,"agentvault.limit_blocked",aid,f"{vendor} · ${(amount/100):.2f} blocked")
+            return self.send_json({"authorization_id":ref,"status":"denied","reason":reason,"credentials_exposed":False,"vault_token":vault_token},409)
+        pay_status="settled" if tx_hash else "authorized"
+        db.execute("INSERT INTO agent_spending_authorizations(id,agent_id,owner_id,idempotency_key,vendor,category,amount_cents,currency,status,denial_reason,created_at) VALUES(?,?,?,?,?,?,?,'USD','authorized','',?)",(ref,aid,user["id"],key,vendor,action_type,amount,stamp))
+        db.execute("INSERT INTO agent_payments(id,agent_id,owner_id,provider,payment_protocol,request_reference,vendor,amount_atomic,asset,network,status,failure_reason,created_at,settled_at) VALUES(?,?,?,'AgentVault','x402',?,?,?,?,?,?,?, ?,?)",(uid(),aid,user["id"],tx_hash or vault_token,vendor,str(amount*10000),"USDC","eip155:42220",pay_status,"",stamp,stamp if tx_hash else None))
+        db.execute("INSERT INTO financial_audit_log(id,agent_id,owner_id,actor_type,actor_id,event_type,policy_version,event_metadata,created_at) VALUES(?,?,?,'owner',?,'payment_authorized',?,?,?)",(uid(),aid,user["id"],user["id"],policy["version"],json.dumps({"vendor":vendor,"action_type":action_type,"amount_cents":amount,"tx_hash":tx_hash,"vault_token":vault_token,"credentials_exposed":False})[:2000],stamp))
+        self.record_agent_activity(db,user,aid,"agentvault_checkout_authorized",{"vendor":vendor,"action_type":action_type,"amount_cents":amount,"tx_hash":tx_hash,"vault_token":vault_token})
+        self.audit(db,user,"agentvault.x402_authorized" if tx_hash else "agentvault.signin_authorized",aid,f"{vendor} · ${(amount/100):.2f}")
+        return self.send_json({"authorization_id":ref,"status":pay_status,"vendor":vendor,"amount_cents":amount,"tx_hash":tx_hash,"vault_token":vault_token,"credentials_exposed":False,"remaining_daily_cents":max(0,policy["daily_limit_cents"]-(spent_today+amount))})
+
+    def wallet_balances(self,db,user):
+        rows=db.execute("SELECT w.agent_id,a.name agent_name,w.public_address FROM agent_wallets w JOIN agents a ON a.id=w.agent_id WHERE a.owner_id=? AND w.provider='AgentVault' AND w.provisioning_status='provisioned' AND w.public_address<>''",(user["id"],)).fetchall()
+        tokens=[("USDC","0xcebA9300f2b948710d2653dD7B07f33A8B32118C",6),("USDT","0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e",6),("USAT","0xD2ab3C9A02DBBAB236BfEC45D1d755DF4267F771",6)]
+        wallets=[]
+        totals={"USDC":0,"USDT":0,"USAT":0,"CELO":0}
+        for r in rows:
+            addr=r["public_address"]; padded="0"*24+addr[2:].lower()
+            b={"agent_id":r["agent_id"],"agent_name":r["agent_name"],"address":addr,"USDC":"0","USDT":"0","USAT":"0","CELO":"0"}
+            try:
+                b["CELO"]=str(int(celo_rpc("eth_getBalance",[addr,"latest"]),16))
+                totals["CELO"]+=int(b["CELO"])
+                for sym,tok,_ in tokens:
+                    val=int(celo_rpc("eth_call",[{"to":tok,"data":"0x70a08231"+padded},"latest"]),16)
+                    b[sym]=str(val); totals[sym]+=val
+            except Exception: pass
+            wallets.append(b)
+        return self.send_json({"wallets":wallets,"totals":{k:str(v) for k,v in totals.items()}})
 
     def evaluate_agent_spending(self,db,user):
         data=self.body(); aid=str(data.get("agent_id","")); agent=db.execute("SELECT * FROM agents WHERE id=? AND owner_id=?",(aid,user["id"])).fetchone()
