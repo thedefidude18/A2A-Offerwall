@@ -210,7 +210,7 @@ class TracksServices:
                  payments: PaymentAdapter | None = None):
         self.identity = identity or UnconfiguredAdapter("Self ID", "identity verification")
         self.wallet = wallet or UnconfiguredAdapter("Altana", "wallet provisioning and session")
-        self.payments = payments or UnconfiguredAdapter("AgentVault / x402", "autonomous payment")
+        self.payments = payments or UnconfiguredAdapter("Celo x402", "autonomous payment")
 
     @staticmethod
     def _state(adapter, responsibility: str) -> dict:
@@ -304,7 +304,7 @@ class TracksServices:
 
     def authorize_payment(self, *, agent_id: str, request: dict, policy: dict, idempotency_key: str) -> dict:
         if not self.payments.available:
-            raise ProviderUnavailable("AgentVault/x402 payment adapter is unavailable")
+            raise ProviderUnavailable("Celo x402 payment adapter is unavailable")
         result = self.payments.authorize_x402(agent_id=agent_id, request=request, policy=policy, idempotency_key=idempotency_key)
         allowed_statuses = ("awaiting_approval", "authorized", "submitted", "confirmed", "failed", "rejected", "expired", "reconciliation_required")
         if not isinstance(result, dict) or result.get("status") not in allowed_statuses:
@@ -313,7 +313,7 @@ class TracksServices:
 
     def payment_status(self, *, provider_reference: str) -> dict:
         if not self.payments.available:
-            raise ProviderUnavailable("AgentVault/x402 payment status is unavailable")
+            raise ProviderUnavailable("Celo x402 payment status is unavailable")
         result=self.payments.payment_status(provider_reference=provider_reference)
         allowed_statuses=("awaiting_approval","authorized","submitted","confirmed","rejected","expired","failed","reconciliation_required")
         if not isinstance(result,dict) or result.get("status") not in allowed_statuses:

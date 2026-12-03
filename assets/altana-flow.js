@@ -7,7 +7,9 @@ document.addEventListener('click', async event => {
     createButton.disabled = true;
     createButton.textContent = recover ? 'Find your Altana passkey…' : 'Waiting for your passkey…';
     try {
-      const altana = await import('/assets/altana/altana-wallet.js');
+      await import('/assets/altana/altana-wallet.js');
+      const altana = window.A2AAltanaWallet;
+      if (!altana) throw new Error('Altana wallet SDK did not initialize. Reload the page and try again.');
       const wallet = recover ? await altana.recoverAgentWallet() : await altana.createAgentWallet();
       await api(`/api/agents/${encodeURIComponent(agentId)}/wallet/associate`, {
         method: 'POST', body: JSON.stringify(wallet)
@@ -20,7 +22,19 @@ document.addEventListener('click', async event => {
     } catch (error) {
       toast(error.message || 'Could not create the Altana passkey wallet.');
       createButton.disabled = false;
-      createButton.textContent = 'Create Altana wallet with passkey';
+      createButton.textContent = recover ? 'Recover existing wallet' : 'Create passkey wallet';
+    }
+    return;
+  }
+
+  const copyButton = event.target.closest('[data-wallet-copy]');
+  if (copyButton) {
+    event.stopImmediatePropagation();
+    try {
+      await navigator.clipboard.writeText(copyButton.dataset.walletCopy || '');
+      toast('Celo wallet address copied.');
+    } catch {
+      toast('Could not copy the wallet address.');
     }
     return;
   }
@@ -36,7 +50,9 @@ document.addEventListener('click', async event => {
     revokeButton.disabled = true;
     try {
       const material = await api(`/api/agents/${encodeURIComponent(agentId)}/wallet/sessions/${encodeURIComponent(sessionId)}/revoke-material`);
-      const altana = await import('/assets/altana/altana-wallet.js');
+      await import('/assets/altana/altana-wallet.js');
+      const altana = window.A2AAltanaWallet;
+      if (!altana) throw new Error('Altana wallet SDK did not initialize. Reload the page and try again.');
       const receipt = await altana.revokeAgentSession(material.session_metadata, material.session_private_key);
       await api(`/api/agents/${encodeURIComponent(agentId)}/wallet/sessions/${encodeURIComponent(sessionId)}/owner-revoke`, {
         method: 'POST', body: JSON.stringify(receipt)
@@ -59,7 +75,9 @@ document.addEventListener('click', async event => {
     if (!state.tracks?.wallet?.session_secret_storage) {
       throw new Error('Secure agent-session storage is not configured. Ask the operator to set A2A_SECRET_ENCRYPTION_KEY.');
     }
-    const altana = await import('/assets/altana/altana-wallet.js');
+    await import('/assets/altana/altana-wallet.js');
+    const altana = window.A2AAltanaWallet;
+    if (!altana) throw new Error('Altana wallet SDK did not initialize. Reload the page and try again.');
     const configRoot = sessionButton.closest('.agent-info-card');
     const config = {
       asset: configRoot.querySelector('[data-session-asset]')?.value,
@@ -79,6 +97,6 @@ document.addEventListener('click', async event => {
   } catch (error) {
     toast(error.message || 'The wallet session was not authorized.');
     sessionButton.disabled = false;
-    sessionButton.textContent = 'Authorize scoped session';
+    sessionButton.textContent = 'Grant access to this agent';
   }
 }, true);

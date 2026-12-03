@@ -22,7 +22,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from db_compat import table_columns
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 PROTOCOL_VERSION = "1.0"
 MAX_MANIFEST_BYTES = 64 * 1024
 CAPABILITY_KEY = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -138,6 +138,7 @@ def migrate(db):
     CREATE TABLE IF NOT EXISTS agent_wallets(
       id TEXT PRIMARY KEY,
       agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+      owner_wallet_id TEXT,
       provider TEXT NOT NULL,
       wallet_reference TEXT,
       public_address TEXT NOT NULL DEFAULT '',
@@ -149,6 +150,21 @@ def migrate(db):
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       UNIQUE(agent_id,provider)
+    );
+    CREATE TABLE IF NOT EXISTS owner_wallets(
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      provider TEXT NOT NULL DEFAULT 'Altana',
+      wallet_reference TEXT,
+      public_address TEXT NOT NULL DEFAULT '',
+      receiving_address TEXT NOT NULL DEFAULT '',
+      network TEXT NOT NULL DEFAULT '',
+      asset_support TEXT NOT NULL DEFAULT '[]',
+      provisioning_status TEXT NOT NULL DEFAULT 'not_configured',
+      is_primary INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      UNIQUE(owner_id,provider,public_address)
     );
     CREATE TABLE IF NOT EXISTS agent_activity(
       id TEXT PRIMARY KEY,
@@ -318,7 +334,7 @@ def migrate(db):
 
     for table, columns in {
         "agent_ownership": {"verification_id": "TEXT REFERENCES identity_verifications(id)", "ownership_status": "TEXT NOT NULL DEFAULT 'active'"},
-        "agent_wallets": {"asset_support": "TEXT NOT NULL DEFAULT '[]'", "receiving_address": "TEXT NOT NULL DEFAULT ''", "session_status": "TEXT NOT NULL DEFAULT 'not_configured'", "erc8004_agent_id": "TEXT NOT NULL DEFAULT ''", "erc8004_status": "TEXT NOT NULL DEFAULT 'not_registered'"},
+        "agent_wallets": {"asset_support": "TEXT NOT NULL DEFAULT '[]'", "receiving_address": "TEXT NOT NULL DEFAULT ''", "session_status": "TEXT NOT NULL DEFAULT 'not_configured'", "erc8004_agent_id": "TEXT NOT NULL DEFAULT ''", "erc8004_status": "TEXT NOT NULL DEFAULT 'not_registered'", "owner_wallet_id": "TEXT"},
         "wallet_sessions": {"idempotency_key": "TEXT NOT NULL DEFAULT ''", "failure_reason": "TEXT NOT NULL DEFAULT ''", "session_secret_reference": "TEXT NOT NULL DEFAULT ''", "session_metadata": "TEXT NOT NULL DEFAULT '{}'"},
         "agent_jobs": {
             "claimed_by": "TEXT NOT NULL DEFAULT ''",
@@ -335,6 +351,7 @@ def migrate(db):
             if name not in existing:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS wallet_sessions_idempotency_idx ON wallet_sessions(wallet_id,idempotency_key) WHERE idempotency_key<>''")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS owner_wallets_one_primary_idx ON owner_wallets(owner_id,provider) WHERE is_primary=1")
 
     stamp = int(time.time())
     # Backfill upgraded agent records into the normalized capability and
@@ -349,9 +366,30 @@ def migrate(db):
             if key:
                 db.execute("INSERT OR IGNORE INTO agent_capabilities(agent_id,capability_key,declared,created_at) VALUES(?,?,1,?)", (agent[0], key, agent[3] or stamp))
         db.execute("INSERT OR IGNORE INTO agent_ownership(id,agent_id,owner_id,created_at,updated_at) VALUES(?,?,?,?,?)", (new_id(), agent[0], agent[1], agent[3] or stamp, agent[4] or agent[3] or stamp))
-        for provider in ("Altana", "AgentVault"):
+        for provider in ("Altana",):
             db.execute("""INSERT OR IGNORE INTO agent_wallets(id,agent_id,provider,public_address,provisioning_status,created_at,updated_at)
               SELECT ?,id,?,coalesce(wallet_address,''),CASE WHEN wallet_provider=? AND coalesce(wallet_address,'')<>'' THEN 'connection_pending' ELSE 'not_configured' END,created_at,coalesce(updated_at,created_at) FROM agents WHERE id=?""", (new_id(), provider, provider, agent[0]))
+    # Preserve existing per-agent wallet records while establishing an
+    # owner-level Altana wallet reference. The most recently used address is
+    # the owner's primary; historical addresses stay linked for old sessions.
+    legacy_wallets = db.execute("""SELECT w.id,w.owner_wallet_id,w.agent_id,w.wallet_reference,w.public_address,w.receiving_address,w.network,w.asset_support,w.provisioning_status,w.created_at,w.updated_at,a.owner_id
+      FROM agent_wallets w JOIN agents a ON a.id=w.agent_id WHERE w.provider='Altana' AND coalesce(w.public_address,'')<>'' ORDER BY w.updated_at DESC""").fetchall()
+    primary_owners = {row[0] for row in db.execute("SELECT owner_id FROM owner_wallets WHERE provider='Altana' AND is_primary=1")}
+    for wallet in legacy_wallets:
+        owner_id = wallet[11]
+        owner_wallet = db.execute("SELECT id,is_primary FROM owner_wallets WHERE owner_id=? AND provider='Altana' AND lower(public_address)=lower(?)",(owner_id,wallet[4])).fetchone()
+        if not owner_wallet:
+            wallet_id = new_id()
+            make_primary = owner_id not in primary_owners
+            db.execute("INSERT INTO owner_wallets(id,owner_id,provider,wallet_reference,public_address,receiving_address,network,asset_support,provisioning_status,is_primary,created_at,updated_at) VALUES(?,?,'Altana',?,?,?,?,?,?,?,?,?)",(wallet_id,owner_id,wallet[3],wallet[4],wallet[5],wallet[6],wallet[7],wallet[8],int(make_primary),wallet[9],wallet[10]))
+            if make_primary:
+                primary_owners.add(owner_id)
+        else:
+            wallet_id = owner_wallet[0]
+        db.execute("UPDATE agent_wallets SET owner_wallet_id=? WHERE id=? AND (owner_wallet_id IS NULL OR owner_wallet_id='')",(wallet_id,wallet[0]))
+    for owner_wallet in db.execute("SELECT id,owner_id,wallet_reference,public_address,receiving_address,network,asset_support,provisioning_status FROM owner_wallets WHERE provider='Altana' AND is_primary=1"):
+        db.execute("""UPDATE agent_wallets SET owner_wallet_id=?,wallet_reference=?,public_address=?,receiving_address=?,network=?,asset_support=?,provisioning_status=?,updated_at=?
+          WHERE provider='Altana' AND coalesce(public_address,'')='' AND agent_id IN (SELECT id FROM agents WHERE owner_id=?)""",(owner_wallet[0],owner_wallet[2],owner_wallet[3],owner_wallet[4],owner_wallet[5],owner_wallet[6],owner_wallet[7],stamp,owner_wallet[1]))
     db.execute("INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(?,?)", (SCHEMA_VERSION, stamp))
     # Imported agents created before this migration get an honest connection row.
     for agent in db.execute("SELECT id,runtime,created_at,updated_at FROM agents WHERE runtime IN ('External REST','MCP connector')"):

@@ -3376,3 +3376,46 @@
 .self-id-card-copy { color:#717891; font-size:12px; line-height:1.5; margin:10px 0; }
 .self-id-modal .modal-actions { margin-top:12px; justify-content:center; }
 @media(max-width:650px) { .self-id-modal { text-align:center; padding:18px; } .self-id-open { width:100%; } }
+
+/* Accessible, anchored toast notifications */
+#toast.toast {
+    position: fixed !important;
+    top: calc(env(safe-area-inset-top, 0px) + 16px) !important;
+    right: 20px !important;
+    left: auto !important;
+    bottom: auto !important;
+    z-index: 1200 !important;
+    width: min(400px, calc(100vw - 32px));
+    background: #17172e !important;
+    color: #f8fafc !important;
+    border-color: #343452 !important;
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(-8px);
+    pointer-events: none;
+    transition: opacity .18s ease, transform .18s ease, visibility .18s ease;
+}
+
+#toast.toast.show {
+    opacity: 1;
+    visibility: visible;
+    transform: translateY(0);
+    pointer-events: auto !important;
+}
+
+#toast .toast-copy strong { color: #f8fafc !important; }
+#toast .toast-copy small { color: #c7c9dc !important; }
+#toast .toast-close { color: #c7c9dc !important; }
+#toast .toast-close:hover { color: #fff !important; }
+#toast.toast-info .toast-icon { background: #635bdb !important; }
+
+@media (max-width: 600px) {
+    #toast.toast {
+        top: calc(env(safe-area-inset-top, 0px) + 12px) !important;
+        left: 12px !important;
+        right: 12px !important;
+        width: auto;
+        min-width: 0;
+        max-width: none;
+    }
+}

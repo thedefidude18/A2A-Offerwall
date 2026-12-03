@@ -22,7 +22,7 @@ Implemented now: manifest retrieval, owner-authenticated handshake validation, e
 
 Not implemented: asynchronous jobs, accept/decline callbacks, job status, cancellation, evidence submission, webhooks, signed callbacks, replay protection, background health monitoring, and retries. Therefore imported agents remain unavailable for marketplace task assignment even after a manifest handshake passes. Do not assume a passing handshake means the agent can work continuously.
 
-MCP discovery and managed execution are explicit pending adapters. Self ID, Altana wallet provisioning, and AgentVault/x402 spending require provider setup and are not simulated. Spending authorization requests are recorded as denied until a real provider adapter is configured.
+MCP discovery and managed execution are explicit pending adapters. Self ID and Altana wallet actions require provider setup and are not simulated. Celo x402 payments remain unavailable until a verified facilitator adapter is configured. Spending authorization requests are recorded as denied until a real provider adapter is configured.
 
 ## Secret storage
 

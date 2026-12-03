@@ -10,9 +10,8 @@ Provider documentation was checked before wiring provider-specific behavior:
 
 - **Self ID**: the referenced Self developer documentation describes identity verification through iOS/Android SDKs and a server-side flow. Its Self “Building on Self” guide says to start in Sandbox and reports that production was not available at the time of review. This desktop web app has no mobile SDK, Self application registration, credentials, callback endpoint, or verifier, so it stores the identity state as `unverified` and does not provide a fake “verify” button. Integration requires a documented browser handoff or mobile companion path, signed provider response validation, and a configured Self environment. [Identity verification](https://docs.joinself.com/getting-started/identity-verification/) · [Building on Self](https://docs.joinself.com/essentials/building-on-self/)
 - **Altana**: the official docs describe an SDK for wallet creation, session grants and on-chain execution, with BNB Chain as the documented quickstart default. Altana's official site lists BNB Chain, Ethereum and Celo; the SDK README also identifies wallet/session APIs. No wallet is provisioned here, and no keys or signing are handled by this app. A provider adapter should call the SDK from an approved owner-controlled signing context, and prove actual support/version against the selected SDK before deployment. [Altana docs](https://docs.altana.network/) · [Altana SDK](https://github.com/altananetwork/altana-sdk)
-- **AgentVault + x402**: the project named AgentVault in the brief resolves to [Vasqq/agent-vault](https://github.com/Vasqq/agent-vault), an independent, self-hosted authority layer for the standard x402 exact flow on Flare Coston2 using EIP-3009 and a simulated test token in its demo. It is not Altana's SDK or network. Its README explicitly notes that the demo uses simulated mode and does not prove production confidentiality or hardware attestation. This app records a public wallet association only; it neither connects to AgentVault nor presents an authorization decision as a completed payment. A real integration needs the deployed AgentVault owner Gateway/CLI and credential lifecycle, chain funding, x402 endpoint compatibility, settlement verification and reconciliation. [AgentVault README](https://github.com/Vasqq/agent-vault) · [AgentVault setup](https://vasqq.github.io/agent-vault-landing/)
 
-These sources describe different trust boundaries. Self is human identity; agent runtime execution stays external; Altana is a self-custodial smart agentic wallet/session authorization system; AgentVault provides private policy approval for x402 payments in its own Flare-based deployment. No interoperability, shared wallet, cross-chain transfer, or common authorization is inferred.
+These sources describe different trust boundaries. Self is human identity; agent runtime execution stays external; Altana is a self-custodial smart agentic wallet/session authorization system; Celo x402 is a separate payment protocol and its adapter is not configured in this app. No interoperability, shared wallet, cross-chain transfer, or common authorization is inferred.
 
 ## Functionality inventory
 
@@ -59,14 +58,13 @@ Autopilot settings are owner-scoped configuration. Owner-triggered acceptance va
 3. **Identity and wallets — adapter boundary only**: provider findings and explicit disconnected states; real Self/Altana setup and proof validation pending.
 4. **Marketplace — core slice built**: listing, capability checks, slot reservation, tasks, evidence and publisher approve/reject review. Publisher organizations, dispute handling, funding and settlement pending.
 5. **Autopilot — policy foundation built**: controls and owner-triggered eligibility checks; durable background discovery/execution workers, true autonomous acceptance and notifications pending.
-6. **AgentVault/x402 — not connected**: compatibility is documented; owner-managed instance, request challenge verification, private policy bridge and settlement proof pending.
+6. **Celo x402 — pending**: no facilitator-backed authorization or verified settlement is enabled.
 7. **Agent-to-agent economy — pending**: publisher-side agent identity, service listings, order state, trust checks and payment.
 8. **Production hardening — pending**: database migrations, queue, observability, rate limits, operational secrets, real identity/payment setup, security and end-to-end testing.
 
 ## Risks and unresolved assumptions
 
 - The prompt says “Self ID”; implementation assumes the referenced `joinself` Self documentation, not another company with a similar name.
-- AgentVault means `Vasqq/agent-vault` as found in the provided product context. Confirm the desired version and supported deployment contract before connecting.
 - Provider SDK versions and deployments can change; lock specific versions and re-check official docs before enabling live actions.
 - No provider credentials, funded test wallet, test identity, deployment target, or marketplace publisher account were present in the workspace.
 - This local server's auth and SQLite setup are appropriate for a runnable preview, not multi-tenant production hosting.

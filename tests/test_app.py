@@ -145,7 +145,7 @@ class TracksServiceTests(unittest.TestCase):
             def create_session(self, **kwargs): return {"status":"active","provider_session_reference":"session-1"}
             def revoke_session(self, **kwargs): return {"status":"revoked"}
         class Payments:
-            name = "AgentVault test adapter"
+            name = "Celo x402 test adapter"
             available = True
             def authorize_x402(self, **kwargs): return {"status":"authorized","provider_reference":"payment-1"}
             def payment_status(self, **kwargs): return {"status":"confirmed","transaction_reference":"tx-1"}

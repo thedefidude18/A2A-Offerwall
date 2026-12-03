@@ -971,7 +971,7 @@ def handle_authed_ad_route(handler, db, user: dict, path: str, method: str, quer
             if earn:
                 db.execute(
                     "INSERT INTO campaign_settlements(id,earning_id,campaign_id,publisher_owner_id,asset,amount_atomic,provider,provider_reference,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(earning_id) DO NOTHING",
-                    (new_uuid(), earn["id"], conv["campaign_id"], conv["publisher_owner_id"], conv["reward_asset"], conv["reward_atomic"], "AgentVault / x402", "", "settlement_required", ts, ts),
+                    (new_uuid(), earn["id"], conv["campaign_id"], conv["publisher_owner_id"], conv["reward_asset"], conv["reward_atomic"], "Celo x402", "", "settlement_required", ts, ts),
                 )
         notify_campaign(db, conv["publisher_owner_id"], "publisher", f"conversion.{decision}", f"Conversion {decision}", campaign_id=conv["campaign_id"], detail=reason or conv["external_conversion_id"])
         handler.send_json({"id": conv_id, "status": decision, "settlement_status": "settlement_required" if decision == "approved" else "none"})

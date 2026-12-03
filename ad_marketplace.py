@@ -413,7 +413,7 @@ def migrate_ad_marketplace(db):
       publisher_owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       asset TEXT NOT NULL DEFAULT 'cNGN',
       amount_atomic TEXT NOT NULL DEFAULT '0',
-      provider TEXT NOT NULL DEFAULT 'AgentVault / x402',
+      provider TEXT NOT NULL DEFAULT 'Celo x402',
       provider_reference TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'settlement_required',
       created_at INTEGER NOT NULL,
